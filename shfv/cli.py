@@ -358,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     bc.add_argument("records", type=Path, nargs="+")
     bc.add_argument("--when", help="the run's time, for the heading (default: now)")
     bc.add_argument("--run-url", help="the workflow run, linked from the footer")
+    bc.add_argument("--pr-body", action="store_true", help="print each record's PR body instead (re-render)")
     a = ap.parse_args(argv)
     if a.cmd == "bump":
         from . import bump
@@ -366,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
                          a.lean_threads, ["--no-agent"] if a.no_agent else [], a.auth)
     if a.cmd == "bump-comment":
         from . import bump
-        return bump.comment_main(a.records, a.when, a.run_url)
+        return bump.comment_main(a.records, a.when, a.run_url, a.pr_body)
     if a.cmd == "live-select":
         from . import live
         return live.main_select(a.target, a.ref, a.skip_checks, a.max_runs, a.self_repo, a.github_output, a.summary,

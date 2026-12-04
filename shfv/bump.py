@@ -321,10 +321,12 @@ class Bump:
                     self.record["setup_error"] = env_error.group(0)
                 self.save()
                 return False
-        changed = git(tree, "status", "--porcelain").splitlines()
-        self.record["extraction"] = {"files_changed": [ln[3:] for ln in changed],
-                                     "extracted_changed": [ln[3:] for ln in changed if any(
-                                         ln[3:].endswith(e) for e in self.cfg["protected"]["extracted"])]}
+        # -z: one path per entry, unquoted, and no strip() eating the first entry's status column.
+        changed = [e[3:] for e in subprocess.run(["git", "-C", str(tree), "status", "--porcelain", "-z"],
+                                                  capture_output=True, text=True, check=True).stdout.split("\0") if e]
+        root = f"{self.lean_root}/" if self.lean_root else ""
+        self.record["extraction"] = {"files_changed": changed, "extracted_changed": [
+            p for p in changed if p.removeprefix(root) in self.cfg["protected"]["extracted"]]}
         msg = (f"Bump Aeneas to {tag}\n\n{self.record['from']['tag']} → {tag} "
                f"(Aeneas {facts['commit'][:7]}, Charon {facts['charon_commit'][:7]}, {facts['lean']}).\n"
                "Pins, lake-manifest.json and the re-extracted Lean code, made by self-healing-fv (shfv bump).")
@@ -418,8 +420,12 @@ def classify(rec: dict, rep: dict | None) -> str:
     esc = [e.get("outcome") for e in (rep or {}).get("escalations", [])]
     if "extraction-setup" in esc:
         return "likely regression: extracted code does not build"
-    if "statement-must-change" in esc:
-        return "extraction output changed: statements need a human"
+    stmts = [e for e in (rep or {}).get("escalations", []) if e.get("outcome") == "statement-must-change"]
+    if stmts:
+        # The pipeline records which changed extracted definitions each broken statement uses (S2).
+        if any(e.get("extraction_change") for e in stmts):
+            return "extraction output changed: statements need a human"
+        return "toolchain change (Lean, Mathlib or the Aeneas library): statements need a human"
     if rep is None:
         return "not repaired yet"
     return "intended change: proofs only"
@@ -436,7 +442,8 @@ def left_items(rep: dict | None) -> list[dict]:
         lab = e.get("outcome") or "proof-hard"
         lab = lab if lab in ("blocked-on", "gate-rejected", "gate-unavailable", "infrastructure-failure") else "proof-hard"
         out.append({"name": e["theorem"], "file": e.get("file"), "line": e.get("line"), "label": lab,
-                    "lean": (e.get("errors") or [""])[0] if isinstance(e.get("errors"), list) else "",
+                    # Repair entries carry the pipeline's reason, not Lean's message (that is in the report).
+                    "lean": e.get("reason") or "",
                     "blocked_by": e.get("blocked_by") or []})
     return out
 
@@ -559,7 +566,8 @@ def pr_body(rec: dict, rep: dict | None) -> str:
         res = "ok" if s["ok"] else f"failed (exit {s.get('rc')})"
         if s["step"] == "build":
             res = "ok" if (rec.get("build") or {}).get("ok") else "proofs broken"
-        out.append(f"| {s['step']} | {res} | {s.get('seconds', 0)} s |")
+        what = f" `{s['cmd']}`" if s["step"] in ("install", "extract") and s.get("cmd") else ""
+        out.append(f"| {s['step']}{what} | {res} | {s.get('seconds', 0)} s |")
     c = cell(rec, rep)
     out += ["", f"**Looks like:** {c['class']} (rule-based first guess)."]
     if rep:
@@ -580,9 +588,12 @@ def pr_body(rec: dict, rep: dict | None) -> str:
             labels = sorted({i["label"] for i in left})
             out += ["", "Labels for this PR: " + ", ".join(f"`{x}`" for x in ["aeneas-update", *labels])]
             if "statement-must-change" in labels:
-                out += ["", "Statements that no longer type-check are about generated code that Aeneas now emits "
-                            "differently. The bot never edits a statement: a human decides whether the new "
-                            "statement says the same thing."]
+                out += ["", "`statement-must-change`: a statement or definition no longer type-checks, because "
+                            + ("Aeneas now emits the generated code it uses differently. " if c["class"].startswith(
+                                "extraction output") else "a library it uses changed (no changed generated code "
+                               "is involved). ")
+                            + "The bot never edits a statement or a definition: a human decides whether the new "
+                            "one says the same thing."]
         t = rep.get("totals") or {}
         if t.get("cost_usd") is not None:
             out += ["", f"Model cost: ${t['cost_usd']:.2f} (API-equivalent)."]
@@ -628,13 +639,17 @@ def main(target: str, clone: Path, base: str, to: str | None, work: Path, out: P
     return 0 if b.record.get("outcome") in ("built", "broken", "up-to-date") else 1
 
 
-def comment_main(records: list[Path], when: str | None, run_url: str | None) -> int:
-    """The tracking-issue comment for several targets' bump.json files (one scheduled run)."""
+def comment_main(records: list[Path], when: str | None, run_url: str | None, pr: bool = False) -> int:
+    """The tracking-issue comment for several targets' bump.json files (one scheduled run); with `pr`,
+    the PR body of each instead. Re-rendering needs no rebuild: the record and the report hold it all."""
     runs = []
     for p in records:
         rec = json.loads(p.read_text())
         rep_path = (rec.get("repair") or {}).get("report")
         rep = json.loads(Path(rep_path).read_text()) if rep_path and Path(rep_path).exists() else None
         runs.append((rec, rep, rec.get("urls")))
+    if pr:
+        print("\n\n".join(pr_body(rec, rep) for rec, rep, _ in runs))
+        return 0
     print(issue_comment(runs, when or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), run_url))
     return 0

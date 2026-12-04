@@ -139,7 +139,8 @@ REPORT = {"verdict": "partially-accepted", "broken": {"proofs": [{}, {}, {}], "s
                       {"theorem": "Spqr.b_spec", "outcome": "proof-hard", "file": "Spqr/B.lean", "line": 3},
                       {"theorem": "Spqr.c_spec", "outcome": "blocked-on", "file": "Spqr/C.lean", "line": 9}],
           "escalations": [{"theorem": "Spqr.d_spec", "outcome": "statement-must-change", "file": "Spqr/D.lean",
-                           "line": 5, "errors": ["unknown constant `spqr.Foo.bar` @x"]}],
+                           "line": 5, "errors": ["unknown constant `spqr.Foo.bar` @x"],
+                           "extraction_change": ["spqr.Foo.bar"]}],
           "totals": {"cost_usd": 1.234}}
 
 
@@ -147,6 +148,10 @@ def test_classification_follows_the_rules():
     assert bump.classify(record(extract_ok=False) | {"outcome": "extraction-failed"}, None).startswith("likely regression")
     assert bump.classify(record("built"), None) == "no break"
     assert bump.classify(record(), REPORT) == "extraction output changed: statements need a human"
+    # SPQR's bump to nightly-2026.12.04-bdd300b: a Mathlib API change broke its copy of a linter.
+    lib = {**REPORT, "escalations": [{**REPORT["escalations"][0], "extraction_change": []}]}
+    assert bump.classify(record(), lib).startswith("toolchain change")
+    assert "a library it uses changed" in bump.pr_body(record(), lib)
     only_proofs = {**REPORT, "escalations": []}
     assert bump.classify(record(), only_proofs) == "intended change: proofs only"
     ext = {**REPORT, "escalations": [{"theorem": "F.lean", "outcome": "extraction-setup"}]}
@@ -197,4 +202,4 @@ def test_the_pr_body_says_exactly_what_is_left():
     assert "| Lean | `v4.35.0` | `v4.36.0` |" in body
     assert "**Left for a human (3).**" in body and "Aeneas `ab34bd2…bdd300b` with Lean v4.35.0→v4.36.0" in body
     assert "Labels for this PR: `aeneas-update`, `blocked-on`, `proof-hard`, `statement-must-change`" in body
-    assert "never edits a statement" in body and "$1.23" in body
+    assert "never edits a statement" in body and "$1.23" in body and "Aeneas now emits" in body
