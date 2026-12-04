@@ -3,6 +3,7 @@
   shfv repair --case dalek-lean-verify/e65b46d0 --agent claude-code [--model M]
   shfv repair --repo <clone> --base <sha> --head <sha> [--pr N --title T]   (live input)
   shfv live-select [--target T --ref R]                                       (the live workflow)
+  shfv bump --target spqr --repo <clone> [--check]                         (scheduled Aeneas update)
   shfv render runs/<case>/<run id>/report.json
   shfv export runs/<case>/<run id> ... [--to docs/examples/reports]
   shfv compare-human runs/ [--out summary.md] [--csv theorems.csv]
@@ -335,7 +336,37 @@ def main(argv: list[str] | None = None) -> int:
     co.add_argument("--target", required=True)
     co.add_argument("--workflow", default="self-heal.yml", help="the caller's workflow file (default self-heal.yml)")
     co.add_argument("--out", type=Path, help="default: data/live/<target>.jsonl")
+    bu = sub.add_parser("bump", help="bump a target's Aeneas pin on a local branch, re-extract, build and repair; "
+                        "writes the PR body and tracking-issue comment, posts nothing (shfv/bump.py)")
+    bu.add_argument("--target", required=True, help="target config with a [bump] section")
+    bu.add_argument("--repo", type=Path, required=True, help="a clone of the target; the bump is a new branch in a "
+                    "worktree of it under --work, so the clone's own checkout is not touched")
+    bu.add_argument("--base", default="origin/HEAD", help="the commit to bump from (default origin/HEAD)")
+    bu.add_argument("--to", help="this Aeneas release tag instead of the newest that changes the commit")
+    bu.add_argument("--check", action="store_true", help="detect only: print the current pin and the newest release")
+    bu.add_argument("--no-repair", action="store_true", help="stop after the build")
+    bu.add_argument("--per-run-usd", type=float, help="the repair's per-run cap (default: the target config's)")
+    bu.add_argument("--lean-threads", type=int, help="LEAN_NUM_THREADS for the build and the repair")
+    bu.add_argument("--work", type=Path, default=WORK)
+    bu.add_argument("--out", type=Path, help="where bump.json, pr-body.md and issue-comment.md go "
+                    "(default: runs/bump/<target>-<UTC time>)")
+    bu.add_argument("--no-agent", action="store_true", help="the repair's no-model sweep only")
+    bu.add_argument("--auth", choices=["login", "api-key"], default="login",
+                    help="the repair agent's authentication, as for repair; with api-key, ANTHROPIC_API_KEY is "
+                         "taken out of the environment first, so the target's scripts never see it")
+    bc = sub.add_parser("bump-comment", help="the tracking-issue comment for one scheduled run's bump.json files")
+    bc.add_argument("records", type=Path, nargs="+")
+    bc.add_argument("--when", help="the run's time, for the heading (default: now)")
+    bc.add_argument("--run-url", help="the workflow run, linked from the footer")
     a = ap.parse_args(argv)
+    if a.cmd == "bump":
+        from . import bump
+        out = a.out or ROOT / "runs" / "bump" / f"{a.target}-{provenance.now().strftime('%Y%m%dT%H%M%SZ')}"
+        return bump.main(a.target, a.repo, a.base, a.to, a.work, out, a.check, a.no_repair, a.per_run_usd,
+                         a.lean_threads, ["--no-agent"] if a.no_agent else [], a.auth)
+    if a.cmd == "bump-comment":
+        from . import bump
+        return bump.comment_main(a.records, a.when, a.run_url)
     if a.cmd == "live-select":
         from . import live
         return live.main_select(a.target, a.ref, a.skip_checks, a.max_runs, a.self_repo, a.github_output, a.summary,
