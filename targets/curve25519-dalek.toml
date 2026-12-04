@@ -13,6 +13,9 @@ github = "dalek-cryptography/curve25519-dalek"
 [lean]
 # The Lake project is curve25519-dalek/lean inside the repo; the Cargo workspace is the repo root.
 repo_lean_root = "curve25519-dalek/lean"
+# A workspace holds the whole repo, so the gate finds the Lake project here (without it: "no root
+# module has a source file in <workspace>").
+workspace_project = "curve25519-dalek/lean"
 # Lake's default targets: ForHumans (specs, top-level theorems, the axiom/coverage/definition
 # checks), Curve25519Dalek (the Aeneas translation) and Proofs.
 build_targets = ["ForHumans", "Curve25519Dalek", "Proofs"]
