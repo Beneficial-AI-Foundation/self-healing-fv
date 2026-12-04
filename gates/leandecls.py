@@ -12,11 +12,15 @@ import re
 # `public`, `protected`, `meta` or `noncomputable`, `unsafe`, `partial` or `nonrec`). Missing `public`
 # let a `public theorem` fold into the previous declaration's body (gate re-check #3, 2026-11-03).
 MODIFIERS = r"(?:private|public|protected|meta|noncomputable|partial|unsafe|nonrec)"
+# A declaration name: dotted parts, each plain or a `«…»` quoted part that may hold spaces and any
+# other character but `»` (upstream curve25519-dalek: `abbrev «&P + &Q»`). Read up to the first space,
+# such a name was cut to `«&P`, so its record never matched and coverage failed (213 declarations).
+NAME = r"(?:«[^»\n]*»|[^\s:({\[⦃«])"
 DECL_RE = re.compile(
     r"^[ \t]*(?:@\[[^\]]*\][ \t]*)*"
     rf"(?:{MODIFIERS}[ \t]+)*"
     r"(theorem|lemma|def|abbrev|instance|axiom|opaque|structure|inductive|class|example)\b[ \t]*"
-    r"([^\s:({\[⦃]*)"
+    rf"({NAME}*)"
 )
 # Lines that end the previous declaration even though they are not declarations.
 BOUNDARY_RE = re.compile(

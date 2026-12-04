@@ -7,12 +7,12 @@ from __future__ import annotations
 
 import re
 
-from .leandecls import MODIFIERS, is_record_of, parse, strip_comments
+from .leandecls import MODIFIERS, NAME, is_record_of, parse, strip_comments
 from .snapshot import module_of
 
 # Every declaration modifier Lean accepts (leandecls.MODIFIERS): a `public theorem` that this parse
 # missed went uncounted (gate re-check #3, 2026-11-03).
-THEOREM_RE = re.compile(r"^\s*(?:@\[[^\]]*\]\s*)*(?:" + MODIFIERS + r"\s+)*(?:theorem|lemma)\s+([^\s:({\[⦃]+)")
+THEOREM_RE = re.compile(r"^\s*(?:@\[[^\]]*\]\s*)*(?:" + MODIFIERS + r"\s+)*(?:theorem|lemma)\s+(" + NAME + r"+)")
 # Does not know the module system's `public section` (gate re-check #2, 2026-11-03): its `end` then
 # pops an enclosing namespace and later theorems are misnamed. This parse no longer names a broken
 # theorem (scope.resolve uses Lean's source lines); it only checks coverage, where a misread scope can
@@ -88,7 +88,7 @@ def written_name(d: dict) -> str | None:
     statement (delta check of re-check #5, 2026-11-04). None if there is none to read."""
     if d["name"] and not d["name"].startswith("<"):
         return d["name"]
-    m = re.search(r"(?:^|\s)" + re.escape(d["kind"]) + r"\s+([^\s:({\[⦃]+)", d.get("statement") or "")
+    m = re.search(r"(?:^|\s)" + re.escape(d["kind"]) + r"\s+(" + NAME + r"+)", d.get("statement") or "")
     return m.group(1) if m else None
 
 
