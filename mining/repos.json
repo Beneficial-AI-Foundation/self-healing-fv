@@ -181,5 +181,13 @@
       "regex": "^(\\S+)"
     },
     "_notes": "Upstream dalek since PR 927 (2026-11-24); BAIF's copy is Beneficial-AI-Foundation/curve25519-dalek-fork. The Aeneas Lean library is a git dependency whose rev is the release tag in AENEAS_VERSION.txt. ForHumans/Theorems/<File>/* and ForHumans/Specs/Representation/<File>/* are generated from templates by scripts/gen-config-specs.py."
+  },
+  "elliptic-curve": {
+    "github": "Beneficial-AI-Foundation/elliptic-curve",
+    "rev": "origin/main",
+    "proof_roots": [
+      "EllipticCurve/"
+    ],
+    "_notes": "A Mathlib library with no Rust or extraction; a Lake dependency of upstream curve25519-dalek."
   }
 }
