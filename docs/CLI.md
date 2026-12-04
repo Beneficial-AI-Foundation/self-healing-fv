@@ -145,6 +145,21 @@ uv run shfv repair --target dalek-lean-verify --base origin/master --head FETCH_
 
 `.github/workflows/live.yml` runs this silently on open PRs ([ACTIONS.md](ACTIONS.md)). Its PR selection is `shfv live-select`.
 
+### Bump Aeneas
+
+`shfv bump` makes the change itself, then runs the live path on it (DESIGN.md §9.7). It needs a `[bump]` section in the target config (SPQR and libsignal-verify have one), the target's own extraction prerequisites (Node, `rustup`, and for SPQR and libsignal-verify `protoc`; `PROTOC=<path>` works), and a clone of the target:
+
+```
+GH_TOKEN=$(gh auth token) uv run shfv bump --target spqr --repo <clone> --check      # detect only
+GH_TOKEN=$(gh auth token) uv run shfv bump --target spqr --repo <clone> --lean-threads 6 --per-run-usd 15
+uv run shfv bump-comment runs/bump/*/bump.json > issue-comment.md                     # one run, several targets
+```
+
+- The bump is a new branch `shfv/aeneas-<tag>` in a worktree under `--work`; the clone's checkout and its other branches are not touched. It pushes nothing and posts nothing.
+- Steps, each with its command, exit status, time and log tail, go to `<out>/bump.json` (default `runs/bump/<target>-<time>/`), with the full log in `bump.log`. Then `pr-body.md` and `issue-comment.md`; the repair's own run is under `<out>/runs/`.
+- The token only reads Aeneas releases; it and `ANTHROPIC_API_KEY` leave the environment before the target's scripts run. With `--auth api-key` the key goes to the repair alone.
+- `--to <tag>` bumps to a given release; `--no-repair` stops after the build; `--no-agent` runs the repair's sweep only.
+
 ## 4. Read the report
 
 `report.md` is the full report. On a target's PR it goes to the workflow run's summary page, and the PR comment is a short form of it (`shfv comment`, [ACTIONS.md](ACTIONS.md)); preview that with `shfv comment report.json --print …`. It is written for a reviewer who has not read the design, and it opens with one of five verdicts:

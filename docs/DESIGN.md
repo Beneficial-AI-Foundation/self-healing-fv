@@ -738,6 +738,19 @@ No default numbers yet: they come from the pilot runs (§8.5).
 - **Job summary:** each run writes a short human-readable summary to the workflow run page.
 - **Bot health:** the run record holds the data for a few simple counters: runs, outcomes, gate rejections by check, and cost. A small script turns them into a weekly report for BAIF's own repos.
 
+### 9.7 Scheduled Aeneas updates (prototype, 2026-12-04)
+
+The same pipeline, started by a new Aeneas release instead of a failed PR. `shfv bump` (`shfv/bump.py`) and the parked `.github/workflows/toolchain-bump.yml`:
+
+1. **Detect.** The newest Aeneas release whose commit differs from the target's pin. Aeneas tags a nightly release every day, also when the commit has not moved, so the commit in the tag decides, not the tag. Charon is not tracked on its own: each Aeneas release bundles the Charon commit in its `charon-pin`, and a target can use only that one.
+2. **Bump** on a branch `shfv/aeneas-<tag>` from the target's default branch: the pin (the target config's `[bump]` names the file), the release checks a target keeps next to it (libsignal-verify's `rust/aeneas-config.yml`), `lean-toolchain` from Aeneas' own, then `lake update aeneas`.
+3. **Re-extract and build** with the target's own install and extract commands (`[bump]`), then one commit with everything they changed, then `lake build`. The repair still never runs Charon or Aeneas: the extraction is the trigger, as a human's bump commit would be, and it matches the Rust by construction (this step stands in for S1's extraction check). A failed extraction stops the run before any repair; a failure that names a missing system tool is `setup-failed`, never reported as an Aeneas regression.
+4. **Repair** with `shfv repair --base <default branch> --head <bump commit>` (§3.6). The gate holds the bot to the bump as committed (§4.9). Statements the new extraction broke escalate as `statement-must-change` and the audit lists what changed; the bot never edits a statement, a trusted model or the extracted code. Gate-accepted repairs are a second commit on the branch.
+5. **Deliver** (not built): one PR per target with both commits, its body (`pr-body.md`) listing what is left, each with a label (`proof-hard`, `blocked-on`, `statement-must-change`, `extraction-setup`) and the upstream cause (the Aeneas commit range and any Lean change).
+6. **Report** (not built): one comment per run on one tracking issue (`shfv bump-comment`): a table with the same columns every run, one row per target.
+
+The bump job holds the model key and runs the target's scripts, so it has no write token. A separate publish job without the key pushes the branch (carried as a git bundle artifact) and opens the PR with a GitHub App token (§3.4, §9.3). `shfv bump` removes the GitHub token and the model key from the environment before any step runs, and passes the key to the repair alone.
+
 ## 10. Related work and reuse
 
 **Agent harnesses for Lean verification of Rust.** *auto_verify_dalek* [AVD] removes every proof and internal spec from the verified curve25519-dalek, keeps the extracted code and top-level specs, and asks agents to rebuild the rest. Its harness runs a headless coding agent per node of the call graph, leaves first, and accepts work only through deterministic gates: scope, statement fingerprints, `sorry` accounting and an axiom whitelist. We reuse its gates (§4.5) and its per-node, leaves-first structure (§3.3, S4). The difference is the direction of trust: there the code is frozen and the agent writes specs, while here the specs are frozen and the code has changed under them.
