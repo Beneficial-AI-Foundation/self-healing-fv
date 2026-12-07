@@ -244,6 +244,15 @@ The single `replay` job has a read-only token, and the checkout does not keep it
 
 DESIGN.md first planned the pilot on a fork of the target repo. It runs here instead. A replay takes the target's history from a clone, so a fork would add nothing the run uses. A public fork would also need a credential to read this private repo, and would make the logs and transcripts public. The cost: private repos get the smaller standard runner (2 cores, about 7 GB of memory, versus 4 cores and 16 GB for public repos), so the runner limits measured here are conservative. In V1, the reusable workflow lives in this repo anyway (§9.1).
 
+## Codex review of gate PRs
+
+[`.github/workflows/gate-review.yml`](../.github/workflows/gate-review.yml) runs a Codex code review on every PR in this repo that changes the gate (`gates/**`, `tests/gate/**`), because a gate bug is the one bug that can let a weakened statement through (DESIGN.md §4.8). It writes the findings into one comment on the PR, marked `<!-- shfv:codex-gate-review -->` and updated on each push. **Advisory only:** it is not a required check and never blocks a merge; the gate's own tests and the human reviewer decide.
+
+- **When:** a PR is opened, pushed to, reopened or marked ready, and its diff touches the gate. Drafts are skipped until they are marked ready. A new push cancels the review of the old head. Re-run by hand: `gh workflow run gate-review.yml -R Beneficial-AI-Foundation/self-healing-fv -f pr=<n>` (any open PR).
+- **The prompt** is [`.github/codex/prompts/gate-review.md`](../.github/codex/prompts/gate-review.md): what the gate is, the rules it must keep, what to look for (inputs accepted that should be rejected, misattributed declarations, fail-open paths, weakened checks, missing planted tests in both references), Lean surface-syntax cases to try against any parser change, and the output format (severity P0–P3, `file:line`, a failing input). Edit it there; Codex's built-in GitHub review reads [`gates/AGENTS.md`](../gates/AGENTS.md) instead. The PR's title and body are not passed to Codex.
+- **Isolation.** `openai/codex-action` runs on the PR's merge commit with the `:read-only` permission profile and the default `drop-sudo` safety strategy; its job has a read-only token that the checkout does not keep. The key stays in the action's API proxy. The action runs only if the user who triggered it has write access here. Posting happens in a separate job, whose only permission is `pull-requests: write`. The review is model output: `@` mentions in it are broken up so it notifies nobody.
+- **Secret:** `GATE_REVIEW_OPENAI_API_KEY` (repo secret), for this review only, with its own budget. A Codex agent for the repair bot gets a separate key (the adapter's `CODEX_API_KEY`, `shfv/agents/codex_cli.py`), so each can be capped and revoked on its own; `tests/test_workflow_secrets.py` fails if a workflow mixes them. Without the key (not set, or a PR from a fork) the workflow skips the review with a notice in the run summary and posts nothing. Model and effort are Codex's defaults.
+
 ## Pilot results
 
 | Run | Case | Runner | Outcome | Wall time | Peak memory | Peak disk | Cost |
