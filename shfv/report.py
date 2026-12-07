@@ -566,6 +566,12 @@ def render(r: dict, apply_cmd: str | None = None) -> str:
                        + ": " + ", ".join(f"[`{f}`]({u})" if u else f"`{f}`" for f, u in list(d["files"].items())[:5])
                        + ". The bot repairs only this repository's proofs.")
             out.append("")
+    checks = sorted({e["module"] for e in (r.get("live_analysis") or {}).get("check_errors") or []})
+    if checks:
+        out.append("The target's own check modules (" + ", ".join(f"`{m}`" for m in checks) + ") fail with the "
+                   "failing proofs stubbed, as every stub is `sorry`. They are not held against a partial repair; "
+                   "a complete one must pass them (DESIGN.md §4.5).")
+        out.append("")
 
     out += audit_section(r, r.get("audit_focus"))
 
@@ -645,7 +651,10 @@ def render(r: dict, apply_cmd: str | None = None) -> str:
             out.append("Accepted per theorem (component acceptance): every check below passed on the bot's edits, and "
                        "no accepted proof rests on a theorem that is still broken."
                        + (f" Not covered, because it cannot be built yet: {len(ex.get('modules', []))} module(s), e.g. "
-                          + ", ".join(f"`{m}`" for m in ex["modules"][:3]) + "." if ex.get("modules") else ""))
+                          + ", ".join(f"`{m}`" for m in ex["modules"][:3]) + "." if ex.get("modules") else "")
+                       + (" The target's own checks " + ", ".join(f"`{c['module']}`" for c in ex["checks"])
+                          + " fail while proofs are still stubbed; they must pass once every proof is repaired."
+                          if ex.get("checks") else ""))
         out.append("")
         if g.get("verdict") == "gate-unavailable":
             out.append("**The gate could not decide**, so nothing was accepted and nothing is held against the "

@@ -621,11 +621,23 @@ def toy_live(tmp_path_factory):
     git(repo, "commit", "-qam", "re-extract")
     dupns = git(repo, "rev-parse", "HEAD")
     git(repo, "checkout", "-q", "main")
+    # branch `cbase`, then `checked` (check modules, DESIGN.md §4.5): the base has Toy/Check.lean, which
+    # nothing imports and which fails if a spec theorem rests on `sorry`; the change re-extracts.
+    git(repo, "checkout", "-qb", "cbase", base)
+    (repo / "Toy/Check.lean").write_text(CHECK)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "a check module")
+    git(repo, "checkout", "-qb", "checked")
+    (repo / "Toy/Funs.lean").write_text((repo / "Toy/Funs.lean").read_text().replace(OLD_DOUBLE, NEW_DOUBLE))
+    git(repo, "commit", "-qam", "re-extract")
+    checked = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
     return {"root": root, "repo": repo, "base": base, "head": head, "ok": ok, "bad": bad, "model": model,
-            "axiom": axiom, "cheat": cheat, "added": added, "mixed": mixed, "dupns": dupns}
+            "axiom": axiom, "cheat": cheat, "added": added, "mixed": mixed, "dupns": dupns,
+            "checked": checked}
 
 
-def run_live(toy_live, monkeypatch, head, script, label, github=None, base="main"):
+def run_live(toy_live, monkeypatch, head, script, label, github=None, base="main", config=CONFIG):
     import mine_history
     from shfv import live
     monkeypatch.setitem(mine_history.REPO_CONFIGS, "toy", {
@@ -633,7 +645,7 @@ def run_live(toy_live, monkeypatch, head, script, label, github=None, base="main
         "external": ["Toy/FunsExternal.lean"], "proof_roots": ["Toy/"],
         "toolchain": ["lean-toolchain", "lakefile.toml", "lake-manifest.json"]})
     cfg = toy_live["root"] / "toy.toml"
-    cfg.write_text(CONFIG.format(per_run_usd=10.0))
+    cfg.write_text(config.format(per_run_usd=10.0))
     record = live.live_record("toy", toy_live["repo"], base, head, pr=12, title="Re-extract", github=github)
     agent = FakeAgent(script)
     run = Run(record["case_id"], cfg, agent, toy_live["repo"], toy_live["root"] / "work", toy_live["root"] / "runs",
@@ -795,6 +807,44 @@ def test_mixed_change_repairs_what_it_can_and_escalates_the_rest(toy_live, monke
     d = rep["delivery_diff"]
     assert d and "sorry" not in d and "Toy/Stmt.lean" not in d, d
     applies_to(toy_live, toy_live["mixed"], d, "mixed")
+
+
+CHECK = """\
+import Toy
+import Lean
+open Lean Elab Command
+
+/-- info: checked -/
+#guard_msgs in
+run_cmd do
+  for n in [``double_spec, ``double_even, ``triple_spec] do
+    let ax ← liftCoreM (collectAxioms n)
+    if ax.contains ``sorryAx then throwError "{n} uses sorry"
+  logInfo "checked"
+"""
+CHECKED = CONFIG.replace("[lean]\n", '[lean]\ncheck_modules = ["Toy.Check"]\n')
+
+
+def test_a_check_module_fails_under_stubs_and_must_pass_a_complete_repair(toy_live, monkeypatch):
+    """Check modules (DESIGN.md §4.5, decided 2026-12-07): the target's own check fails while proofs
+    are stubbed, so it no longer makes the case ineligible; the complete repair passes it."""
+    rep, md, agent = run_live(toy_live, monkeypatch, toy_live["checked"], GOOD, "checked", base="cbase",
+                              config=CHECKED)
+    assert [c[0] for c in agent.calls] == ["double_spec", "double_even"]
+    g = rep["gate"]
+    assert rep["verdict"] == "accepted", (g["verdict"], g["unavailable"], g["failed_checks"])
+    assert g["excluded"]["checks"] == []
+
+
+def test_a_partial_repair_lists_the_check_module_it_cannot_pass_yet(toy_live, monkeypatch):
+    script = {**GOOD, "double_even": ("gave-up", None, None)}
+    rep, md, agent = run_live(toy_live, monkeypatch, toy_live["checked"], script, "checked-partial", base="cbase",
+                              config=CHECKED)
+    g = rep["gate"]
+    assert rep["verdict"] == "partially-accepted", (g["verdict"], g["unavailable"], g["failed_checks"])
+    assert g["accepted_theorems"] == ["double_spec"] and g["kept_stubs"] == ["double_even"]
+    assert g["excluded"]["checks"] == [{"module": "Toy.Check", "status": "failed"}]
+    assert "The target's own checks `Toy.Check` fail while proofs are still stubbed" in md, md
 
 
 def test_the_delivery_never_carries_a_stub():

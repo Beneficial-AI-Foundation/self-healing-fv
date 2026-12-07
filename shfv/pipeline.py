@@ -761,12 +761,21 @@ class Run:
             self.timing["prepare_s"] = time.time() - t0
             if self.live:
                 a = self.replay
+                # The target's check modules (DESIGN.md §4.5, 2026-12-07) fail by the stubs: the gate
+                # holds a complete repair to them, so they are not errors a human must fix first.
+                checks = set(self.cfg["lean"].get("check_modules", []))
+                root = (self.cfg["lean"].get("repo_lean_root") or self.wp).rstrip("/")
+                check_of = lambda f: (m if (m := self.modules(self.broken).module(
+                    f[len(root) + 1:] if root and f.startswith(root + "/") else f)) in checks else None)
+                errs = a.get("file_errors", []) + a.get("header_errors", [])
                 report["live_analysis"] = {
                     "verdict": a.get("verdict"), "rounds": len(a.get("broken_rounds", [])),
                     # Errors no proof edit can fix (imports, attributes, hung files): the case is then
                     # ineligible, and these are what a human has to look at.
                     "other_errors": [{k: e.get(k) for k in ("file", "line", "msg")}
-                                     for e in a.get("file_errors", []) + a.get("header_errors", [])][:20],
+                                     for e in errs if not check_of(e["file"])][:20],
+                    "check_errors": [{**{k: e.get(k) for k in ("file", "line", "msg")}, "module": check_of(e["file"])}
+                                     for e in errs if check_of(e["file"])][:20],
                     "timeouts": [t["file"] for t in a.get("timeouts", [])]}
             if self.live and self.replay.get("verdict", "").startswith("setup failure"):
                 # The head's extracted code does not build: no proof can be repaired against it (§3.3 S1).
