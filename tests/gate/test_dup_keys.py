@@ -139,11 +139,19 @@ def test_a_replay_repairs_both_copies(env, acceptance):
 
 # ------------------------------------------------------------------ planted violations
 
-def test_the_copy_the_pr_added_is_not_a_repair_target(env):
-    """By key, C would pair with A's base version and its repair would be accepted. It has no version
-    before the PR, so its proof is not the bot's to change (G0)."""
-    v = run(env, "added-copy", configs(C=FIX, A=FIX, B=FIX))
+def added_copy_violations(v: dict) -> list[dict]:
+    return [x for x in v["checks"]["G0"]["violations"] if x.get("decl") == "double_cfg"]
+
+
+@pytest.mark.parametrize("name, b", [("added-copy", FIX), ("added-copy-b-stubbed", SORRY)])
+def test_the_copy_the_pr_added_is_not_a_repair_target(env, name, b):
+    """By key, C (`double_cfg`, the first in the file) would pair with A's base version and its repair
+    would be accepted. It has no version before the PR, so its proof is not the bot's to change (G0),
+    and the violation names C. With B left stubbed, the gate before this change accepted the candidate
+    (Codex review, 2026-12-07): by position it took B, not C, as the copy with no base version."""
+    v = run(env, name, configs(C=FIX, A=FIX, B=b))
     assert_rejected(v, "G0")
+    assert added_copy_violations(v), v["checks"]["G0"]["violations"]
 
 
 def test_a_repair_of_one_copy_that_changes_the_other_copys_statement(env):
