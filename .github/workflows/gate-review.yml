@@ -2,7 +2,9 @@
 # gates/ or tests/gate/, Codex reviews the change read-only with this project's prompt
 # (.github/codex/prompts/gate-review.md), and the findings go into one sticky PR comment, updated on
 # each push. Advisory only: not a required check, never blocks a merge; the gate's own tests are the
-# check. Without the OPENAI_API_KEY secret (not set yet, or a fork's PR) it skips with a notice.
+# check. Its key is GATE_REVIEW_OPENAI_API_KEY, used by this workflow only: a Codex agent for the repair
+# bot has its own (CODEX_API_KEY, shfv/agents/codex_cli.py; tests/test_workflow_secrets.py keeps them
+# apart). Without the key (not set yet, or a fork's PR) it skips with a notice.
 # Docs: docs/ACTIONS.md, "Codex review of gate PRs".
 name: gate-review
 
@@ -33,7 +35,7 @@ jobs:
     steps:
       - id: check
         env:
-          HAS_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+          HAS_KEY: ${{ secrets.GATE_REVIEW_OPENAI_API_KEY != '' }}
           PR: ${{ github.event.pull_request.number || inputs.pr }}
         run: |
           [[ "$PR" =~ ^[0-9]+$ ]] || { echo "::error::bad PR number: '$PR'"; exit 1; }
@@ -41,7 +43,7 @@ jobs:
           if [ "$HAS_KEY" = "true" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
-            msg="Skipped the Codex gate review of PR #$PR: the OPENAI_API_KEY secret is not available (not set in this repo, or a PR from a fork)."
+            msg="Skipped the Codex gate review of PR #$PR: the GATE_REVIEW_OPENAI_API_KEY secret is not available (not set in this repo, or a PR from a fork)."
             echo "::notice::$msg"
             echo "$msg" >> "$GITHUB_STEP_SUMMARY"
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -79,7 +81,7 @@ jobs:
         id: codex
         uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec  # v1.14
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          openai-api-key: ${{ secrets.GATE_REVIEW_OPENAI_API_KEY }}
           prompt-file: .github/codex/prompts/gate-review.md
           permission-profile: ":read-only"
           safety-strategy: drop-sudo
