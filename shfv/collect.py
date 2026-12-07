@@ -132,8 +132,10 @@ def row(run: dict, decisions: dict | None, report: dict | None, patch: str | Non
         # The caller's own `if` skipped its job: a completion with no PR (a push to the default branch or to
         # a branch without a PR), or SELF_HEAL=off. Nothing was decided, and nothing failed.
         out["decision"] = "caller skipped (no PR, or SELF_HEAL=off)"
+    elif decisions is None and run.get("conclusion") == "cancelled":
+        out["decision"] = CANCELLED_EARLY
     elif decisions is None:
-        flags.append("no decisions record (select crashed or was cancelled)")
+        flags.append(NO_DECISIONS)
     elif d.get("run") and report is None:
         flags.append("picked but no report (the repair job crashed, timed out or was cancelled)")
     if report and (report.get("verdict") == "failed" or g.get("unavailable")):
@@ -142,6 +144,21 @@ def row(run: dict, decisions: dict | None, report: dict | None, patch: str | Non
         flags.append("gate-unavailable" if g.get("unavailable") else f"failed ({why})")
     out["flags"] = flags
     return out
+
+
+# The caller's job-level concurrency cancels a waiting run when a newer completion for the same PR (or,
+# with no PR, for the same empty group) arrives, before `select` writes its decisions. The newer run
+# decides, so nothing was lost. Rows collected before 2026-12-04 carry the crash flag for these runs;
+# `needs_look` drops it.
+CANCELLED_EARLY = "cancelled before select ran (a newer run took over)"
+NO_DECISIONS = "no decisions record (select crashed or was cancelled)"
+
+
+def needs_look(r: dict) -> list[str]:
+    """The row's flags, less the crash flag on a run that was only cancelled before select ran."""
+    if r.get("conclusion") == "cancelled" and r.get("decision") in (None, CANCELLED_EARLY):
+        return [f for f in r.get("flags", []) if f != NO_DECISIONS]
+    return list(r.get("flags", []))
 
 
 def collect(api, token: str | None, repo: str, workflow: str, seen: set[int],
@@ -206,7 +223,7 @@ def summary(live: Path) -> str:
                 "broken": len(th), "repaired": sum(t.get("outcome") == "repaired" for t in th),
                 "cost": sum(r.get("cost_usd") or 0 for r in bot),
                 "median_min": round(walls[len(walls) // 2] / 60) if walls else None,
-                "flagged": sum(bool(r.get("flags")) for r in rs),
+                "flagged": sum(bool(needs_look(r)) for r in rs),
                 "from": min((r["created_at"][:10] for r in rs), default="–"),
                 "to": max((r["created_at"][:10] for r in rs), default="–")}
 

@@ -59,7 +59,7 @@ def test_rows_for_skips_repairs_and_crashes():
         name, obj = files[url]
         return zipped("report.json" if name.startswith("live-") else "decisions.json", obj)
 
-    api = FakeAPI([run(4, conclusion="cancelled"), run(3, conclusion="failure"), run(2), run(1), run(5, status="in_progress")], arts)
+    api = FakeAPI([run(4, conclusion="failure"), run(3, conclusion="failure"), run(2), run(1), run(5, status="in_progress")], arts)
     rows = collect.collect(api, None, "o/spqr", "self-heal.yml", seen={1}, fetch=fetch)
     assert [r["run_id"] for r in rows] == [2, 3, 4]  # seen and unfinished runs left out, oldest first
     r2, r3, r4 = rows
@@ -79,8 +79,20 @@ def test_a_run_the_caller_skipped_is_not_flagged_as_a_crash():
     with no PR, and the caller's `if` skips its job. 9 of 13 flags were these."""
     r = collect.row(run(9, conclusion="skipped"), None, None)
     assert r["decision"].startswith("caller skipped") and r["flags"] == []
-    assert collect.row(run(9, conclusion="cancelled"), None, None)["flags"] == [
+    assert collect.row(run(9, conclusion="failure"), None, None)["flags"] == [
         "no decisions record (select crashed or was cancelled)"]
+
+
+def test_a_run_cancelled_before_select_is_not_flagged():
+    """libsignal-verify, Nov 3 - Dec 3: 56 of 58 flags were runs the caller's concurrency cancelled
+    before select ran; a newer run decided each time."""
+    r = collect.row(run(9, conclusion="cancelled"), None, None)
+    assert r["flags"] == [] and r["decision"] == collect.CANCELLED_EARLY
+    legacy = {**r, "decision": None, "flags": [collect.NO_DECISIONS]}
+    assert collect.needs_look(legacy) == []
+    assert collect.needs_look({**legacy, "conclusion": "failure"}) == [collect.NO_DECISIONS]
+    picked = collect.row(run(9, conclusion="cancelled"), decisions(), None)
+    assert "no report" in picked["flags"][0]  # a picked run cancelled mid-repair still needs a look
 
 
 def test_a_failed_run_names_its_outcome():
