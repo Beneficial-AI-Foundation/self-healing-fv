@@ -203,10 +203,14 @@ def test_the_base_must_pass_every_check(env):
     assert not [p for p in compare.preconditions(cfg, B, K, K) if "check" in p]
 
 
-@pytest.mark.parametrize("change", ["problem", "missing", "unknown"])
+MALFORMED = ["unknown", None, "garbage", {}, False, "PASSED"]
+
+
+@pytest.mark.parametrize("change", ["problem", "missing", *range(len(MALFORMED))])
 def test_a_snapshot_without_a_trustworthy_check_result_cannot_be_judged(env, change):
     """A check module that is imported by the audited modules (it would check itself) is a snapshot
-    problem; a snapshot with no result for a listed check, or `unknown`, cannot be relied on."""
+    problem; a snapshot with no result for a listed check, `unknown`, or anything but the three results
+    the snapshot gives, cannot be relied on (Codex review, 2026-12-07: `null` was accepted)."""
     cfg = tomllib.loads(env["cfg"].read_text())
     B, K = snap(env, "B"), snap(env, "K")
     bad = json.loads(json.dumps(K))
@@ -215,8 +219,56 @@ def test_a_snapshot_without_a_trustworthy_check_result_cannot_be_judged(env, cha
     elif change == "missing":
         bad.pop("checks")
     else:
-        bad["checks"]["modules"]["Toy.Check"] = "unknown"
+        bad["checks"]["modules"]["Toy.Check"] = MALFORMED[change]
     assert any("candidate snapshot" in p and "Toy.Check" in p for p in compare.preconditions(cfg, B, K, bad))
+
+
+@pytest.mark.parametrize("reference", ["base", "head"])
+@pytest.mark.parametrize("value", [None, "garbage"])
+def test_a_complete_candidate_with_a_malformed_check_result_is_not_accepted(env, reference, value):
+    """End to end: the candidate that fails the check (`aux`), with its check result replaced."""
+    root, cfg = env["root"], env["cfg"]
+    run(env, "aux", VALID_AUX, TWICE_FIX, reference=reference, extra=AUX)
+    c = json.loads((root / "aux.C.json").read_text())
+    c["checks"]["modules"]["Toy.Check"] = value
+    bad = root / f"aux-{value}.C.json"
+    bad.write_text(json.dumps(c))
+    live = ["--head-tree", str(root / "head"), "--stubs", str(root / "aux.stubs.json")] if reference == "head" else []
+    out = root / f"aux-{value}.{reference}.V.json"
+    v = gate("compare", "--config", str(cfg), "--base", str(root / "B.json"), "--broken", str(root / "K.json"),
+             "--diff", str(root / "aux.patch"), "--candidate", str(bad), "--reference", reference,
+             "--acceptance", "component", *live, "--out", str(out))
+    assert v.returncode in (0, 1, 2, 3), v.stderr
+    got = json.loads(out.read_text())
+    assert got["verdict"] == "gate-unavailable", got["verdict"]
+
+
+def test_a_check_blocked_through_an_unaudited_module_is_blocked(env, tmp_path):
+    """Toy.Check imports Toy.Support (audited by nothing), which imports Toy.Specs. With Toy.Specs
+    failing, Lake builds neither: the check is blocked, not passed (Codex review, 2026-12-07)."""
+    from gates import snapshot
+    tree = tmp_path / "tree"
+    shutil.copytree(env["root"] / "base", tree, ignore=shutil.ignore_patterns(".lake"))
+    (tree / "Toy/Support.lean").write_text("import Toy.Specs\n\ntheorem support : True := trivial\n")
+    (tree / "Toy/Check.lean").write_text(CHECK.replace("import Toy\n", "import Toy.Support\n"))
+    cfg = tomllib.loads(CONFIG)
+    imports = snapshot.lean_imports(tree, cfg)
+    mods = snapshot.project_modules(tree, cfg, None, imports)
+    assert "Toy.Support" not in mods and "Toy.Check" not in mods
+    dirs = snapshot.module_dirs(tree, cfg, imports)
+    observed = {m: "observed" for m in mods}
+    build = {"ok": False, "failed_modules": ["Toy.Specs"], "timeout": False}
+    got = snapshot.check_status(cfg, tree, build, mods, observed | {"Toy.Specs": "failed", "Toy": "blocked"},
+                                imports, dirs)
+    assert got == {"modules": {"Toy.Check": "blocked"}, "problems": []}, got
+    # An unaudited module in its imports that fails by itself: blocked too.
+    build = {"ok": False, "failed_modules": ["Toy.Support"], "timeout": False}
+    got = snapshot.check_status(cfg, tree, build, mods, observed, imports, dirs)
+    assert got["modules"] == {"Toy.Check": "blocked"}, got
+    # A failure nothing explains (an unaudited module outside its imports): not passed.
+    build = {"ok": False, "failed_modules": ["Toy.Elsewhere"], "timeout": False}
+    got = snapshot.check_status(cfg, tree, build, mods, observed, imports, dirs)
+    assert got["modules"] == {"Toy.Check": "unknown"}, got
 
 
 def test_a_check_module_inside_the_audited_modules_is_a_problem(env, tmp_path):

@@ -174,8 +174,10 @@ def preconditions(cfg: dict, base: dict, broken: dict, cand: dict, reference: st
     for name, s in (("base", base), ("broken", broken), ("candidate", cand)):
         got = (s.get("checks") or {}).get("modules", {})
         out += [f"{name} snapshot: {p}" for p in (s.get("checks") or {}).get("problems", [])]
+        # Only the three results the snapshot gives; anything else (none, `unknown`, malformed) cannot
+        # be relied on (Codex review, 2026-12-07: `null` was accepted).
         out += [f"{name} snapshot has no result for check module {m}" for m in check_modules(cfg)
-                if got.get(m, "unknown") == "unknown"]
+                if got.get(m) not in ("passed", "failed", "blocked")]
     for m, st in ((base.get("checks") or {}).get("modules", {})).items():
         if st != "passed":
             out.append(f"base snapshot: check module {m} {st}; nothing is stubbed there, so it must pass")
@@ -555,15 +557,15 @@ def compare(cfg: dict, base: dict, broken: dict, cand: dict, diff: str, referenc
     k_checks = (broken.get("checks") or {}).get("modules", {})
     c_checks = (cand.get("checks") or {}).get("modules", {})
     for m in check_modules(cfg):
-        if k_checks.get(m) in ("failed", "blocked") and not (bset or outside):
+        if k_checks.get(m) != "passed" and not (bset or outside):
             unavailable.append(f"check module {m} fails in the stubbed broken state, which has no stub: a check "
                                "is skipped only while proofs are stubbed")
-        if c_checks.get(m) in ("failed", "blocked"):
+        if c_checks.get(m) != "passed":
             if component and kept_stubs:
-                excluded_checks.append({"module": m, "status": c_checks[m]})
+                excluded_checks.append({"module": m, "status": c_checks.get(m)})
             else:
                 v3.append({"check": "G3", "module": m,
-                           "msg": f"check module {m} {c_checks[m]} in the candidate"
+                           "msg": f"check module {m} {c_checks.get(m)} in the candidate"
                                   + (", which keeps no stub" if component else "")
                                   + ": every check must pass where no proof is stubbed"})
     if cand.get("applied_diff_sha256") != hashlib.sha256(diff.encode()).hexdigest():

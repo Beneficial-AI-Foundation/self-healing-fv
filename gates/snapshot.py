@@ -193,11 +193,17 @@ def check_status(cfg: dict, tree: Path, build: dict, mods: dict, status: dict, i
     """{"modules": {check module: passed | failed | blocked | unknown}, "problems": [...]}. A check
     module must have a source file, and must stand outside the audited modules (nothing they import):
     otherwise it would be part of what it checks, and its failure a failure of the audited modules.
-    `blocked`: it imports an audited module that failed or is blocked. `unknown`: the build says
-    nothing about it (it timed out, or failed outside the project)."""
+    `blocked`: a project module it imports, directly or through others (audited or not), failed or
+    is blocked, so Lake did not build it. `passed` needs evidence: the whole build succeeded, or it
+    did not time out and every failure is explained (each audited module has its status, and every
+    failed module is audited or a check module). Anything else is `unknown` (Codex review,
+    2026-12-07: a check blocked through an unaudited module read as passed)."""
     out: dict = {"modules": {}, "problems": []}
     failed = set(build.get("failed_modules", []))
-    for m in check_modules(cfg):
+    checks = check_modules(cfg)
+    explained = (not build.get("timeout") and failed <= set(status) | set(checks)
+                 and all(st in ("observed", "failed", "blocked") for st in status.values()))
+    for m in checks:
         f = module_file(m, dirs)
         if not (tree / f).is_file():
             out["problems"].append(f"check module {m} has no source file ({f})")
@@ -206,16 +212,26 @@ def check_status(cfg: dict, tree: Path, build: dict, mods: dict, status: dict, i
         if m in mods:
             out["problems"].append(f"check module {m} is imported by the audited modules; a check module must "
                                    "stand outside what it checks")
-        deps = imports.get(f, [])
-        if isinstance(deps, str):  # Lean could not read its header
-            out["problems"].append(f"check module {m}: {deps}")
-            deps = []
-        if m in failed:
+        # Its project import closure: every module with a source file in the tree, audited or not.
+        seen, todo, unreadable = set(), [m], False
+        while todo:
+            x = todo.pop()
+            deps = imports.get(module_file(x, dirs), [])
+            if isinstance(deps, str):  # Lean could not read its header
+                out["problems"].append(f"check module {m}: {module_file(x, dirs)}: {deps}")
+                unreadable = True
+                continue
+            for i in deps:
+                if i not in seen and module_file(i, dirs) in imports:
+                    seen.add(i)
+                    todo.append(i)
+        if unreadable:
+            s = "unknown"
+        elif m in failed:
             s = "failed"
-        elif any(status.get(i) in ("failed", "blocked") for i in deps):
+        elif any(i in failed or status.get(i) in ("failed", "blocked") for i in seen):
             s = "blocked"
-        elif build.get("ok") or (not build.get("timeout") and all(st in ("observed", "failed", "blocked")
-                                                                  for st in status.values())):
+        elif build.get("ok") or explained:
             s = "passed"
         else:
             s = "unknown"
