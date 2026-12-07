@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 
 from . import costs, tripwire
+from .context import project_path
 
 MARKER = "<!-- self-healing-fv:report case={case} -->"
 GITHUB_LIMIT = 60000  # GitHub allows ~65,000 characters per comment (§5.2)
@@ -91,6 +92,7 @@ def link(r: dict, file: str, line: int | None, label: str) -> str:
     if not commit:
         return f"`{label}`"
     root = inp.get("repo_lean_root") or ""
+    file = project_path(r, file)  # some records named files from the repo root: no doubled root in the link
     url = f"https://github.com/{inp['repo']}/blob/{commit}/{root + '/' if root else ''}{file}"
     return f"[`{label}`]({url}#L{line})" if line else f"[`{label}`]({url})"
 
@@ -103,16 +105,112 @@ def diff_size(diff: str | None) -> str:
     return f"+{add} −{rem} lines"
 
 
+def short_pin(name: str, value: str | None) -> str:
+    """A pin as a reader wants it: Lean's version (`v4.36.0`), else the commit, short. A release tag that
+    ends in a commit (dalek's `AENEAS_VERSION.txt`: `nightly-2026.11.10-0d21a9e`) gives its commit, not
+    `nightly`; another tag or branch is shown whole."""
+    if not value:
+        return "none"
+    if name == "lean":
+        return value.split(":")[-1]
+    if re.fullmatch(r"[0-9a-f]{7,40}", value):
+        return value[:7]
+    m = re.search(r"[-_.]([0-9a-f]{7,40})$", value)
+    return m.group(1)[:7] if m else value
+
+
 def cause_text(r: dict) -> str:
     causes = r["inputs"].get("causes") or [r["inputs"]["cause"]]
     pins = r["inputs"].get("pin_changes") or {}
     bits = []
     for name in ("lean", "aeneas", "mathlib"):
         if name in pins:
-            a, b = pins[name]
-            a, b = (a.split(":")[-1], b.split(":")[-1]) if name == "lean" else (a[:7], b[:7])
+            a, b = (short_pin(name, x) for x in pins[name])
             bits.append(f"{'Lean' if name == 'lean' else name.capitalize()} `{a}` → `{b}`")
     return ", ".join(causes) + (f" ({'; '.join(bits)})" if bits else "")
+
+
+def pins_words(r: dict) -> str:
+    """'Lean `v4.36.0-rc2` → `v4.36.0` and Mathlib `9d581df` → `fc4f59e`', or ''."""
+    pins = r["inputs"].get("pin_changes") or {}
+    bits = [f"{label} `{short_pin(k, pins[k][0])}` → `{short_pin(k, pins[k][1])}`"
+            for k, label in (("lean", "Lean"), ("aeneas", "Aeneas"), ("mathlib", "Mathlib")) if k in pins]
+    return ", ".join(bits[:-1]) + (" and " if len(bits) > 1 else "") + bits[-1] if bits else ""
+
+
+def other_errors(r: dict) -> list[dict]:
+    return (r.get("live_analysis") or {}).get("other_errors") or []
+
+
+def error_where(r: dict, e: dict) -> str:
+    """`EllipticCurve › EllipticCurve/Weierstrass/Iso.lean:166` for a dependency's file (shfv/context.py),
+    the project-relative path otherwise."""
+    pkg = e.get("package")
+    f = f"{pkg['name']} › {pkg['path']}" if pkg else project_path(r, e.get("file")) or ""
+    return f + (f":{e['line']}" if e.get("line") else "")
+
+
+def dependency_stop(r: dict) -> dict[str, dict]:
+    """{package: {rev, files, n, moved}} when every error outside theorem proofs is in a Lake dependency
+    (dalek's Aeneas bump: `EllipticCurve` does not build on the new Mathlib); else {}."""
+    other = other_errors(r)
+    if not other or not all(e.get("package") for e in other):
+        return {}
+    pins = r["inputs"].get("pin_changes") or {}
+    out: dict[str, dict] = {}
+    for e in other:
+        p = e["package"]
+        d = out.setdefault(p["name"], {"rev": p.get("rev"), "files": {}, "n": 0, "moved": pins.get(p["name"])})
+        d["n"] += 1
+        d["files"].setdefault(p["path"], p.get("url"))
+    return out
+
+
+INELIGIBLE = "case is ineligible: "
+
+
+def ineligible_reason(r: dict) -> str | None:
+    """Why no repair was attempted, when the case was ineligible (every repair `blocked-on` for it)."""
+    rs = r.get("repairs") or []
+    if rs and all(e.get("outcome") == "blocked-on" and (e.get("reason") or "").startswith(INELIGIBLE) for e in rs):
+        return rs[0]["reason"][len(INELIGIBLE):]
+    return None
+
+
+def copy_advice(e: dict) -> str:
+    """What to do about a protected repo-local copy of upstream code that no longer builds."""
+    c = e.get("copy_of") or {}
+    if not c:
+        return ""
+    pkg = c.get("package") or "upstream"
+    src = f"{pkg} at `{short_pin(pkg, c['rev'])}`" if c.get("rev") else pkg
+    what = f"[the upstream file]({c['url']})" if c.get("url") else "the upstream file"
+    return (f"It is a repo-local copy of {c.get('upstream') or 'upstream code'} (`{c['path']}`): re-copy it from "
+            f"{what} ({src}), re-apply the local changes{' (' + c['note'] + ')' if c.get('note') else ''}, and re-run.")
+
+
+def waiting_words(e: dict, examples: bool = False) -> str:
+    """'149 modules cannot be built until it is fixed; `negate_spec` and `sub_spec` use it directly;
+    971 declarations of the base depend on it', or ''. `examples`: name a few of the modules."""
+    w = e.get("waiting") or {}
+    bits = []
+    if w.get("modules_n"):
+        bits.append(f"{w['modules_n']} module{'s' * (w['modules_n'] != 1)} cannot be built until it is fixed"
+                    + (" (e.g. " + ", ".join(f"`{m}`" for m in w["modules"][:3]) + ")" if examples and w.get("modules")
+                       else ""))
+    direct = [d for d in w.get("direct") or [] if not d.startswith("_private.")]
+    if direct:
+        shown = distinct_short_names(direct)[:6]
+        # The record keeps the first WAITING_SHOWN (shfv/context.py); `direct_n` counts them all.
+        more = len(direct) - len(shown) + max(0, w.get("direct_n", 0) - len(w.get("direct") or []))
+        listed = [f"`{x}`" for x in shown]
+        text = (", ".join(listed) + f" and {more} more") if more > 0 else \
+            " and ".join([", ".join(listed[:-1]), listed[-1]]) if len(listed) > 1 else listed[0]
+        bits.append(text + f" use{'s' * (len(listed) == 1 and more <= 0)} it directly")
+    if w.get("users_n"):
+        bits.append(f"{w['users_n']} declaration{'s' * (w['users_n'] != 1)} of the base depend"
+                    f"{'s' * (w['users_n'] == 1)} on it")
+    return "; ".join(bits)
 
 
 def gate_table(r: dict, g: dict) -> list[str]:
@@ -452,13 +550,22 @@ def render(r: dict, apply_cmd: str | None = None) -> str:
         out.append(f"| **Cost** | $0.00: no agent was run · whole run {fmt_s(t.get('wall_seconds'))} |")
     out.append("")
 
-    other = (r.get("live_analysis") or {}).get("other_errors") or []
+    other = other_errors(r)
     if other:
         out.append(f"**Errors outside theorem proofs at the head** ({len(other)}; no proof edit can fix these, and "
                    "nothing in the modules they stop from building can be accepted):")
         out.append("")
-        out.append(fence("\n\n".join(f"{e['file']}:{e.get('line') or ''} {e['msg']}" for e in other[:5]), limit=3000))
+        out.append(fence("\n\n".join(f"{error_where(r, e)} {e['msg']}" for e in other[:5]), limit=3000))
         out.append("")
+        pkgs: dict[str, dict] = {}
+        for e in other:
+            if p := e.get("package"):
+                pkgs.setdefault(p["name"], {"rev": p.get("rev"), "files": {}})["files"].setdefault(p["path"], p.get("url"))
+        for n, d in pkgs.items():
+            out.append(f"`{n}` is a Lake dependency of this project" + (f", pinned at `{short_pin(n, d['rev'])}`" if d["rev"] else "")
+                       + ": " + ", ".join(f"[`{f}`]({u})" if u else f"`{f}`" for f, u in list(d["files"].items())[:5])
+                       + ". The bot repairs only this repository's proofs.")
+            out.append("")
 
     out += audit_section(r, r.get("audit_focus"))
 
@@ -467,8 +574,10 @@ def render(r: dict, apply_cmd: str | None = None) -> str:
         label = e["file"].rsplit("/", 1)[-1] if e["outcome"] == "extraction-setup" else short_name(e["theorem"])
         out.append(f"#### Escalated: {link(r, e['file'], e.get('line'), label)} · `{e['outcome']}`")
         out.append("")
-        why = ("the body of this definition no longer type-checks after the change (new extracted code or dependencies); definitions "
-               "are frozen like statements, so changing it is a spec decision" if e.get("definition")
+        why = ("this declaration no longer type-checks after the change (new extracted code or dependencies), and it is "
+               "in a file the target config protects, which the bot never edits" if e.get("protected")
+               else "the body of this definition no longer type-checks after the change (new extracted code or dependencies); "
+               "definitions are frozen like statements, so changing it is a spec decision" if e.get("definition")
                else OUTCOME_TEXT.get(e["outcome"], e["outcome"]))
         out.append(f"**Why:** {why}{' (its proof does not parse)' if e.get('parse_error') else ''}. Lean reports:")
         out.append("")
@@ -484,9 +593,30 @@ def render(r: dict, apply_cmd: str | None = None) -> str:
             out.append(f"**What changed in the extracted code:** `{short_name(x['name'])}`")
             out.append("")
             out.append(fence(f"- {x['before']}\n+ {x['after']}", "diff"))
+        if e.get("protected"):
+            out.append("")
+            out.append(f"**Protected file** (`{e['protected']}` in the target config): the bot never edits it. "
+                       + copy_advice(e))
+        if w := waiting_words(e, examples=True):
+            out.append("")
+            out.append(f"**What waits on it:** {w}.")
+        out.append("")
+    # Theorems not attempted for one shared reason (an ineligible case) are listed once, not one block each.
+    groups: dict[str, list[dict]] = {}
+    for e in repairs:
+        if e.get("outcome") == "blocked-on" and not e.get("attempts") and not e.get("blocked_by"):
+            groups.setdefault(e.get("reason") or "", []).append(e)
+    shared = {k: v for k, v in groups.items() if len(v) > 1}
+    for reason, es in shared.items():
+        out.append(f"#### Not repaired ({len(es)}) · `blocked-on`")
+        out.append("")
+        out.append(f"**Why:** {reason or OUTCOME_TEXT['blocked-on']}.")
+        out.append("")
+        labels = distinct_short_names([e["theorem"] for e in es])
+        out += [f"- {link(r, e['file'], e.get('line'), label)}" for e, label in zip(es, labels)]
         out.append("")
     for e in repairs:
-        if e.get("outcome") in ("repaired", "passed-checks"):
+        if e.get("outcome") in ("repaired", "passed-checks") or e in shared.get(e.get("reason") or "", []):
             continue
         out.append(f"#### Not repaired: {link(r, e['file'], e.get('line'), short_name(e['theorem']))} · `{e['outcome']}`")
         out.append("")
@@ -678,6 +808,19 @@ def lead(r: dict, pr: str, repaired: list[dict], n_proofs: int, n_stmts: int,
         out.append(f"At {pr}, the extracted Lean code itself fails to build, so there is no state to repair proofs "
                    "against. This usually means the extraction or the hand-written models of external code need "
                    "updating; the errors are below.")
+    elif (dep := dependency_stop(r)) and (not n_proofs or ineligible_reason(r)) and not n_stmts:
+        out += dependency_lead(r, pr, dep, n_proofs)
+    elif not n_stmts and (why := ineligible_reason(r)):
+        out += ineligible_lead(r, pr, why, n_proofs)
+    elif not (n_proofs or n_stmts or escal) and other_errors(r):
+        n = len(other_errors(r))
+        out.append(f"### ⚠️ Needs a human: {n} error{'s' * (n != 1)} outside theorem proofs stop the build")
+        out.append("")
+        out.append(f"At {pr}, the build fails outside theorem proofs (below), so no proof can be checked and the "
+                   "bot did nothing. No proof edit can fix these; a human has to.")
+    elif n_stmts and (prot := [e for e in escal if e["outcome"] == "statement-must-change" and e.get("protected")]) \
+            and len(prot) == n_stmts:
+        out += protected_lead(r, pr, prot, n_proofs)
     else:
         if n_stmts:
             # Statements and definitions both escalate as statement-must-change; count them apart.
@@ -695,11 +838,74 @@ def lead(r: dict, pr: str, repaired: list[dict], n_proofs: int, n_stmts: int,
                        f"type-check{'s' * (n_stmts == 1)}. Fixing {'it' if n_stmts == 1 else 'them'} needs a new "
                        "statement or definition, and the bot never changes either: someone who owns the spec has to "
                        "decide what it should now promise.")
+            waits = [(e, w) for e in escal if e["outcome"] == "statement-must-change" and (w := waiting_words(e))]
+            if len(waits) == 1 and n_stmts == 1:
+                out.append("")
+                out.append(f"**What waits on it:** {waits[0][1]}.")
+            elif waits:
+                out.append("")
+                out.append("**What waits on them:** " + "; ".join(
+                    f"`{short_name(e['theorem'])}`: {w}" for e, w in waits[:5]) + ".")
         else:
             out.append(f"The change {pr} broke {n_proofs} proof{'s' * (n_proofs != 1)}. The bot did not produce a repair "
                        "the gate accepts for all of them, so nothing is proposed; the evidence is below.")
             if note := change_trust_note(r):
                 out += [""] + note[:-1]
+    return out
+
+
+def dependency_lead(r: dict, pr: str, dep: dict[str, dict], n_proofs: int) -> list[str]:
+    """A run stopped because a Lake dependency does not build (dalek's Aeneas bump, `EllipticCurve`)."""
+    names_ = ", ".join(f"`{n}`" for n in dep)
+    out = [f"### ⚠️ Stopped at a dependency: {names_} does not build" + ("" if len(dep) == 1 else " (several)"), ""]
+    moved = pins_words(r)
+    bits = []
+    for n, d in dep.items():
+        pin = (f"moved by the change from `{short_pin(n, d['moved'][0])}` to `{short_pin(n, d['moved'][1])}`"
+               if d.get("moved") else f"pinned at `{short_pin(n, d['rev'])}`, which the change did not move"
+               if d.get("rev") else "")
+        files = ", ".join(f"[`{f}`]({u})" if u else f"`{f}`" for f, u in list(d["files"].items())[:3])
+        bits.append(f"the Lake dependency `{n}`{' (' + pin + ')' if pin else ''} fails to build: "
+                    f"{d['n']} error{'s' * (d['n'] != 1)} in {files}")
+    out.append(f"The change {pr}" + (f" moves {moved}, and" if moved else ",") + " " + "; ".join(bits) + ". "
+               + "Nothing that imports it can be built, so "
+               + (f"none of the {n_proofs} broken proof{'s' * (n_proofs != 1)} could be checked and "
+                  if n_proofs else "no proof of this repository could be checked and ")
+               + "the bot did nothing. Fix the dependency first (a version of it that builds with the new pins), "
+                 "then re-run on the repaired commit.")
+    return out
+
+
+def ineligible_lead(r: dict, pr: str, why: str, n_proofs: int) -> list[str]:
+    """No repair attempted: the broken state cannot be checked (DESIGN.md §3.3 S2)."""
+    added = [e for e in r.get("escalations", []) if e["outcome"] == "added-by-pr"]
+    files = sorted({error_where(r, e).rsplit(":", 1)[0] for e in other_errors(r)})
+    out = [f"### ⚠️ Not attempted: {n_proofs} broken proof{'s' * (n_proofs != 1)}, but the broken state cannot be "
+           "checked", ""]
+    out.append(f"The change {pr} broke {n_proofs} proof{'s' * (n_proofs != 1)}. The bot attempted none: {why}, so "
+               "no repair could be checked or accepted."
+               + (" The errors outside theorem proofs below, in " + ", ".join(f"`{f}`" for f in files[:3])
+                  + (" …" if len(files) > 3 else "") + ", keep those modules from building." if files else "")
+               + (f" Also, {len(added)} theorem{'s' * (len(added) != 1)} this PR added "
+                  f"{'has a failing proof' if len(added) == 1 else 'have failing proofs'}." if added else ""))
+    return out
+
+
+def protected_lead(r: dict, pr: str, prot: list[dict], n_proofs: int) -> list[str]:
+    """Escalations in files the target config protects (SPQR's `HeaderLinter/`): the bot never edits those."""
+    files = sorted({e["file"] for e in prot})
+    out = [f"### ⚠️ Needs a human: protected file{'s' * (len(files) != 1)} "
+           + ", ".join(f"`{f}`" for f in files[:3]) + f" no longer build{'s' * (len(files) == 1)}", ""]
+    kinds = sorted({e["protected"].replace("_", " ") for e in prot})
+    out.append(f"The change {pr} broke {'a file' if len(files) == 1 else 'files'} the target config protects "
+               f"({', '.join(kinds)}): the bot never edits {'it' if len(files) == 1 else 'them'}, so a human has to.")
+    for e in prot:
+        w = waiting_words(e)
+        extra = " ".join(x for x in (copy_advice(e), f"**What waits on it:** {w}." if w else "") if x)
+        if extra:
+            out += ["", (f"`{e['file']}`: " if len(prot) > 1 else "") + extra]
+    if n_proofs:
+        out += ["", f"{n_proofs} broken proof{'s' * (n_proofs != 1)} elsewhere: see below."]
     return out
 
 

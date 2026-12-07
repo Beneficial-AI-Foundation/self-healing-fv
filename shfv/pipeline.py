@@ -35,8 +35,9 @@ from pathlib import Path
 
 from gates import patch, proc  # the diff format and the bounded-subprocess helper, not gate logic
 
-from . import costs, modpaths, provenance, tripwire
+from . import context, costs, modpaths, provenance, tripwire
 from .human_compare import edit_similarity
+from .report import short_pin
 from .agents.base import AgentAdapter, Attempt, Budget, RepairTask
 from .progress import Progress
 
@@ -780,8 +781,8 @@ class Run:
                     report["escalations"].append({"theorem": f, "file": f, "line": errs[0].get("line"),
                                                   "outcome": "extraction-setup", "errors": errors})
                 report["broken"] = {"proofs": [], "statements": []}
-                report["toolchain"] = ((self.broken_root / "lean-toolchain").read_text().strip()
-                                       if (self.broken_root / "lean-toolchain").is_file() else None)
+                report["toolchain"] = ((self.broken / "lean-toolchain").read_text().strip()
+                                       if (self.broken / "lean-toolchain").is_file() else None)
                 self.p.step("escalate: the extracted code does not build at the head → extraction-setup")
                 raise _Done
             t0 = time.time()
@@ -975,6 +976,10 @@ class Run:
             except OSError:
                 pass
         self.close_open_outcomes(report)
+        try:  # display only (shfv/context.py): never costs the run its record
+            context.enrich(report, self.case_dir, self.cfg)
+        except Exception as e:  # noqa: BLE001
+            self.p.step(f"report context skipped: {type(e).__name__}: {e}"[:300])
         report["tripwire"] = self.tripwire(report)
         report["totals"] = self.totals(report, time.time() - t_start)
         report["verdict"] = overall(report)
@@ -1401,7 +1406,7 @@ def pin_summary(record: dict) -> str:
     """E.g. "; Lean v4.21.0 → v4.24.0, aeneas 0eb6619 → d6ff318" for the agent's prompt."""
     pins = record.get("pin_changes") or {}
     parts = [f"Lean {pins['lean'][0].split(':')[-1]} → {pins['lean'][1].split(':')[-1]}"] if "lean" in pins else []
-    parts += [f"{k} {v[0][:7]} → {v[1][:7]}" for k, v in pins.items() if k in ("aeneas", "mathlib")]
+    parts += [f"{k} {short_pin(k, v[0])} → {short_pin(k, v[1])}" for k, v in pins.items() if k in ("aeneas", "mathlib")]
     return f"; {', '.join(parts)}" if parts else ""
 
 
