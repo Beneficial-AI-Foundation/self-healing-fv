@@ -834,8 +834,9 @@ class Run:
             stmt_broken = []
             for key in self.replay.get("statement_broken", []):
                 f, name = key.split("::", 1)
-                full = next((n for n, rec in Bj["records"].items() if rec["module"] == self.modules(self.base).module(f)
-                             and (n == name or n.endswith("." + name))), name)
+                full = named_in(Bj, self.modules(self.base).module(f), f, name) or next(
+                    (n for n, rec in Bj["records"].items() if rec["module"] == self.modules(self.base).module(f)
+                     and (n == name or n.endswith("." + name))), name)
                 errs = [e for e in self.replay.get("statement_errors", []) if e["file"] == f and e["decl"] == name]
                 d = decl_text((self.orig / f).read_text(), name)
                 is_def = key in set(self.replay.get("definition_broken", []))
@@ -849,9 +850,15 @@ class Run:
             # Live: a proof S2 stubbed that is not in the broken set (a theorem the PR added, with no base
             # version) is not repaired, and its stub would stay in any candidate: the gate makes the case
             # ineligible (§4.9, rule 6), so the report escalates it and nothing is spent.
-            in_set = {(b["file"], b["key"].split("#", 1)[0]) for b in broken} | sb
+            # Matched by full name, from K's records by line: dalek states a theorem once per configuration
+            # namespace in one file (`decompress_nist_full_spec`, `…#2` … `#4`), and the key with its `#n`
+            # dropped took copies 2-4 for theorems the PR added. By the key itself when K cannot name it.
+            names = {b["name"] for b in broken} | {x["name"] for x in stmt_broken}
+            keys = {(b["file"], b["key"]) for b in broken} | sb
+            k_mod = self.modules(self.broken).module
+            in_set = lambda f, key: (n in names if (n := named_in(Kj, k_mod(f), f, key)) else (f, key) in keys)
             detail = {f"{d['file']}::{d['decl']}": d for d in self.replay.get("broken_proofs_detail", [])}
-            added_stubs = [s for s in self.stubbed() if self.live and tuple(s.split("::", 1)) not in in_set]
+            added_stubs = [s for s in self.stubbed() if self.live and not in_set(*s.split("::", 1))]
             for s in added_stubs:
                 f, key = s.split("::", 1)
                 d = detail.get(s, {})
@@ -1243,6 +1250,18 @@ SWEEPABLE = {"no-goals", "heartbeats", "unsolved-goals"}
 SWEEP_BUILDS = 3
 SWEEP_HEARTBEATS = 1000000  # 5x Lean's default; raising it is allowed (G0) and shown in the report
 SWEEP_CLOSER = "all_goals first | omega | simp_all | decide | rfl"
+
+
+def named_in(snap: dict, module: str, file: str, key: str) -> str | None:
+    """The full name of declaration `key` (as the replay keys it: `name#n` for the n-th of a name) of
+    `file` in a snapshot: the one record of `module` on its keyword line (StmtCanon's `line`), or None
+    if there is none or several. The pipeline's own lookup, for its labels; the gate names for itself."""
+    text = snap.get("sources", {}).get(file)
+    d = parse_decls(text).get(key) if text is not None else None
+    if d is None:
+        return None
+    at = [n for n, r in snap.get("records", {}).items() if r.get("module") == module and r.get("line") == d["kw_line"]]
+    return at[0] if len(at) == 1 else None
 
 
 def scope_short(key: str) -> str:
