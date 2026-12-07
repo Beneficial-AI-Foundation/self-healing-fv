@@ -805,6 +805,14 @@ def test_repo_paths_become_project_paths_in_every_stub_list():
     assert "stubbed" not in pipeline.repo_to_project({"broken_proofs": []}, "SymCRust/lean")  # older analyses
 
 
+def test_extraction_errors_become_project_paths():
+    """Upstream curve25519-dalek (project in curve25519-dalek/lean/): an extraction-setup escalation
+    linked to curve25519-dalek/lean/curve25519-dalek/lean/Curve25519Dalek/Funs.lean (replay, 2026-12-04)."""
+    rec = {"extraction_errors": [{"file": "curve25519-dalek/lean/Curve25519Dalek/Funs.lean", "line": 3, "msg": "x"}]}
+    out = pipeline.repo_to_project(rec, "curve25519-dalek/lean")
+    assert out["extraction_errors"] == [{"file": "Curve25519Dalek/Funs.lean", "line": 3, "msg": "x"}]
+
+
 def test_written_sorry_and_stub_discount(tmp_path):
     (tmp_path / "b" / "T").mkdir(parents=True)
     (tmp_path / "h" / "T").mkdir(parents=True)

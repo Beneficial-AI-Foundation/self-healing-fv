@@ -27,7 +27,7 @@ import pytest
 from gates.snapshot import DEPS, STMTCANON
 
 # Every toolchain of the targets and the replayed cases (range probe, 2026-11-03).
-TOOLCHAINS = ["v4.21.0", "v4.24.0", "v4.25.2", "v4.28.0-rc1", "v4.30.0-rc2", "v4.31.0", "v4.35.0-rc4", "v4.35.0"]
+TOOLCHAINS = ["v4.21.0", "v4.24.0", "v4.25.2", "v4.28.0-rc1", "v4.30.0-rc2", "v4.31.0", "v4.35.0-rc4", "v4.35.0", "v4.36.0-rc2"]
 
 PROBE = """\
 theorem plain_thm : 1 + 1 = 2 := rfl

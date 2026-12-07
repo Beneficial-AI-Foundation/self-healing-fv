@@ -147,5 +147,47 @@
       "regex": "^aeneas\\s*:.*@\\s*([0-9a-f]{7,40})"
     },
     "_notes": "Aeneas is a path dependency (../../../aeneas/backends/lean); its commit is recorded in Code/EXTRACTION.md. Replaying needs an Aeneas checkout at that path (not yet supported by replay_case.py)."
+  },
+  "curve25519-dalek": {
+    "github": "dalek-cryptography/curve25519-dalek",
+    "rev": "origin/main",
+    "lean_root": "curve25519-dalek/lean",
+    "extraction": [
+      "curve25519-dalek/lean/Curve25519Dalek/Funs.lean",
+      "curve25519-dalek/lean/Curve25519Dalek/Types.lean",
+      "curve25519-dalek/lean/translation.json"
+    ],
+    "external": [
+      "curve25519-dalek/lean/ForHumans/Specs/External/*.lean"
+    ],
+    "extraction_config": [
+      "curve25519-dalek/lean/AENEAS_VERSION.txt",
+      "curve25519-dalek/lean/scripts/*",
+      "curve25519-dalek/lean/translation-patches/*",
+      ".github/workflows/aeneas-translation.yml"
+    ],
+    "rust": [
+      "curve25519-dalek/src/*.rs",
+      "curve25519-dalek/Cargo.toml",
+      "Cargo.toml",
+      "Cargo.lock"
+    ],
+    "proof_roots": [
+      "curve25519-dalek/lean/ForHumans/",
+      "curve25519-dalek/lean/Proofs/"
+    ],
+    "aeneas_pin": {
+      "file": "curve25519-dalek/lean/AENEAS_VERSION.txt",
+      "regex": "^(\\S+)"
+    },
+    "_notes": "Upstream dalek since PR 927 (2026-11-24); BAIF's copy is Beneficial-AI-Foundation/curve25519-dalek-fork. The Aeneas Lean library is a git dependency whose rev is the release tag in AENEAS_VERSION.txt. ForHumans/Theorems/<File>/* and ForHumans/Specs/Representation/<File>/* are generated from templates by scripts/gen-config-specs.py."
+  },
+  "elliptic-curve": {
+    "github": "Beneficial-AI-Foundation/elliptic-curve",
+    "rev": "origin/main",
+    "proof_roots": [
+      "EllipticCurve/"
+    ],
+    "_notes": "A Mathlib library with no Rust or extraction; a Lake dependency of upstream curve25519-dalek."
   }
 }

@@ -1193,7 +1193,7 @@ def repo_to_project(replay: dict, lean_root: str) -> dict:
     for k in ("broken_proofs", "statement_broken", "definition_broken", "stubbed"):
         if k in replay:  # an analysis from before `stubbed` existed keeps its fallback (Run.stubbed)
             out[k] = [fix(x) for x in replay[k]]
-    for k in ("broken_proofs_detail", "statement_errors"):
+    for k in ("broken_proofs_detail", "statement_errors", "extraction_errors"):
         out[k] = [{**d, "file": fix(d.get("file"))} for d in replay.get(k, [])]
     return out
 

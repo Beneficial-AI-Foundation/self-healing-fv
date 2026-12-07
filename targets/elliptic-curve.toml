@@ -1,0 +1,58 @@
+# Target config for Beneficial-AI-Foundation/elliptic-curve (DESIGN.md §3.5): BAIF's elliptic-curve
+# library on Mathlib, a Lake dependency of upstream curve25519-dalek (curve25519-dalek.toml). No Rust
+# and no extraction: its breaks are Lean and Mathlib bumps, and they block dalek's own bumps (an
+# Aeneas update pulls in a newer Mathlib), so it is repaired first.
+# The [lean] and [protected] sections are read by the gate; the rest by the pipeline.
+
+name = "elliptic-curve"
+github = "Beneficial-AI-Foundation/elliptic-curve"
+
+[lean]
+build_targets = ["EllipticCurve"]
+root_modules = ["EllipticCurve"]
+source_roots = ["EllipticCurve/"]
+lean_num_threads = 8
+
+[protected]
+extracted = []
+trusted_models = []
+build_config = ["lakefile.toml", "lakefile.lean", "lean-toolchain", "lake-manifest.json", ".github/"]
+
+[agent]
+adapter = "claude-code"
+model = "claude-opus-5-5"
+tool_profile = "lsp"
+
+[budget]
+# Same prototype caps as the other targets.
+per_theorem_usd = 5.0
+per_theorem_minutes = 25
+per_theorem_turns = 80
+per_run_usd = 20.0
+per_run_minutes = 120
+attempts_per_theorem = 2
+
+[budget.codex]
+per_theorem_turns = false
+per_theorem_usd = false
+
+[repair]
+sweep = true
+
+[live]
+enabled = false
+
+# USD per million tokens; as in dalek-lean-verify.toml (read 2026-10-26).
+[prices."claude-opus-5-5"]
+input = 4.0
+output = 20.0
+cache_read = 0.20
+cache_write_5m = 5.0
+cache_write_1h = 8.0
+
+[prices."claude-sonnet-5-5"]
+input = 2.0
+output = 10.0
+cache_read = 0.10
+cache_write_5m = 2.50
+cache_write_1h = 4.0
