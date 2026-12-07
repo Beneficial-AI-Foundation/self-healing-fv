@@ -99,14 +99,46 @@ def norm(s: str) -> str:
     return " ".join(s.split())
 
 
+def components(name: str) -> list[str] | None:
+    """The parts of a dotted Lean name, each without its `«»` quotes (`N.«a.b».c` → N, a.b, c), or
+    None if it does not split cleanly (an unclosed `«`, a stray `»`, an empty part). Names are compared
+    by parts, never as strings: a dot inside a quoted part is not a namespace boundary, so
+    `«p.«a b».c` (parts `p.«a b`, `c`) is not a `«a b».c` (Codex review of the quoted-name change)."""
+    out, i, n = [], 0, len(name)
+    while True:
+        if name.startswith("«", i):
+            j = name.find("»", i + 1)
+            if j < 0:
+                return None
+            out.append(name[i + 1:j])
+            i = j + 1
+        else:
+            j = i
+            while j < n and name[j] not in ".«»":
+                j += 1
+            if j == i:
+                return None
+            out.append(name[i:j])
+            i = j
+        if i == n:
+            return out
+        if name[i] != "." or i + 1 == n:
+            return None
+        i += 1
+
+
 def is_record_of(record: str, written: str) -> bool:
     """Is `record` (a full name, as StmtCanon writes it) the record of a declaration written as
     `written`? Its name, without a `_private.<Mod>.0.` prefix, is the written name or ends with it
-    after a dot (namespaces). Scope naming (`scope.resolve`) and line coverage (`inventory.missing`)
-    both ask this, so a record on a line never stands for another declaration on that line."""
-    user = record.split(".0.", 1)[1] if record.startswith("_private.") and ".0." in record else record
-    written = written.removeprefix("_root_.")
-    return bool(written) and (user == written or user.endswith("." + written))
+    in whole parts (namespaces; `components`). Scope naming (`scope.resolve`) and line coverage
+    (`inventory.missing`) both ask this, so a record on a line never stands for another declaration
+    on that line. A name that does not split cleanly matches nothing (fail closed)."""
+    rec, w = components(record), components(written.removeprefix("_root_."))
+    if not rec or not w:
+        return False
+    if rec[0] == "_private" and "0" in rec[1:]:
+        rec = rec[rec.index("0", 1) + 1:]
+    return len(rec) >= len(w) and rec[-len(w):] == w
 
 
 def parse(src: str) -> tuple[list[dict], list[str]]:

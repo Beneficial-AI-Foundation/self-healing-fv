@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from .leandecls import MODIFIERS, NAME, is_record_of, parse, strip_comments
+from .leandecls import MODIFIERS, NAME, components, is_record_of, parse, strip_comments
 from .snapshot import module_of
 
 # Every declaration modifier Lean accepts (leandecls.MODIFIERS): a `public theorem` that this parse
@@ -95,8 +95,9 @@ def written_name(d: dict) -> str | None:
 def owned_by(n: str, written: str | None) -> bool:
     """Is record `n` the record of the declaration written as `written`, or a dotted child of it (a
     `where` helper, `Foo.bar.go`)?"""
-    parts = n.split(".")
-    return bool(written) and any(is_record_of(".".join(parts[:k]), written) for k in range(len(parts), 0, -1))
+    parts = components(n)  # whole parts: a dot inside `«…»` is not a child boundary
+    return bool(written) and bool(parts) and any(
+        is_record_of(".".join(f"«{p}»" for p in parts[:k]), written) for k in range(len(parts), 0, -1))
 
 
 def missing(snapshot: dict, skip_modules: set[str] | frozenset = frozenset()) -> tuple[int, list[str]]:
