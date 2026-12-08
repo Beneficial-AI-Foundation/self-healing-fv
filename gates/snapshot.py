@@ -423,13 +423,20 @@ def stmtcanon(tree: Path, cfg: dict, modules: list[str],
     dups = {n: ms for n, ms in dups.items() if ms & project}  # names only libraries declare: theirs
     if not dups:
         records = {n: rs[0] for n, rs in by_name.items()}
-    elif imports is None or any(len(ms) < 2 or not ms <= project for ms in dups.values()):
-        bad = sorted(n for n, ms in dups.items() if imports is None or len(ms) < 2 or not ms <= project)
+    elif imports is None or any(m not in imports for m in modules):
+        # Which modules see a copy is read from the graph; a module missing from it would look like
+        # one that imports nothing, and keep a shared-environment record (Codex review, 2026-12-08).
+        return {}, {**info, "ok": False, "seconds": round(time.time() - t0), "records": 0,
+                    "duplicates": {n: sorted(ms) for n, ms in dups.items()},
+                    "stderr": "a name declared in several modules, and no import graph covering every audited "
+                              f"module (e.g. {next((m for m in modules if m not in (imports or {})), '?')}): "
+                              "the gate cannot tell which modules see a copy"}
+    elif any(len(ms) < 2 or not ms <= project for ms in dups.values()):
+        bad = sorted(n for n, ms in dups.items() if len(ms) < 2 or not ms <= project)
         return {}, {**info, "ok": False, "seconds": round(time.time() - t0), "records": 0,
                     "duplicates": {n: sorted(ms) for n, ms in dups.items()},
                     "stderr": f"a name declared in several modules that the gate cannot place, e.g. {bad[0]} "
-                              f"({', '.join(sorted(dups[bad[0]]))}): one copy in a dependency, or the import "
-                              "graph not given"}
+                              f"({', '.join(sorted(dups[bad[0]]))}): one copy in a dependency"}
     else:
         records, own = _own_environments(tree, cfg, modules, imports, by_name, dups)
         info.update(own)

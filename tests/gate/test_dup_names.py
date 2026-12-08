@@ -301,8 +301,10 @@ def test_what_the_driver_cannot_place_fails_closed(monkeypatch, tmp_path, case):
     fake_stmtcanon(monkeypatch, answer)
     imports = None if case == "no-imports" else {"A": [], "B": [], "C": []}
     records, info = snapshot.stmtcanon(tmp_path, {"lean": {}}, ["A", "B", "C"], imports)
-    if case in ("library", "no-imports"):
+    if case == "library":
         assert not info["ok"] and not records and "cannot place" in info["stderr"]
+    elif case == "no-imports":
+        assert not info["ok"] and not records and "cannot tell" in info["stderr"]
     elif case == "axiom":
         assert "axiom" in records["dup//A"]["error"] and "axiom" in records["dup//B"]["error"]
     if case == "sees-none":
@@ -315,6 +317,28 @@ def test_what_the_driver_cannot_place_fails_closed(monkeypatch, tmp_path, case):
         fake_stmtcanon(monkeypatch, answer2)
         records, info = snapshot.stmtcanon(tmp_path, {"lean": {}}, ["A", "B", "C"], {"A": [], "B": [], "C": []})
         assert "sees none" in records["other"]["error"]
+
+
+def test_partial_import_graph_cannot_preserve_a_shadowed_consumer_record(monkeypatch, tmp_path):
+    """Codex review, 2026-12-08: A (sorry) and E (proved) declare `dup`, U imports A and uses it, Top
+    imports U and E. In the shared environment `u` walks E's proof and looks clean. With U missing from
+    the import graph, U looked like a module that imports nothing: it was not run alone, and its clean
+    record was kept. A graph that leaves out an audited module now fails the snapshot."""
+    from gates import snapshot
+
+    def answer(mods, extra):
+        if "--duplicates" in extra:
+            return 0, [{"duplicate": "dup", "modules": ["A", "E"]}, rec("u", "U", uses=["dup"])], ""
+        if mods == ["U"]:
+            return 0, [rec("u", "U", uses=["dup"], sorry_sources=["dup"], axioms=["sorryAx"])], ""
+        return 0, [], ""
+    fake_stmtcanon(monkeypatch, answer)
+    records, info = snapshot.stmtcanon(tmp_path, {"lean": {}}, ["U", "Top"], {"A": [], "E": [], "Top": ["U", "E"]})
+    assert not info["ok"] and not records and "U" in info["stderr"]
+    # With the whole graph, U runs alone and its record rests on A's `sorry`.
+    records, info = snapshot.stmtcanon(tmp_path, {"lean": {}}, ["U", "Top"],
+                                       {"A": [], "E": [], "U": ["A"], "Top": ["U", "E"]})
+    assert info["ok"] and records["u"]["sorry_sources"] == ["dup//A"], records
 
 
 def test_a_failed_own_environment_run_fails_the_snapshot(monkeypatch, tmp_path):
