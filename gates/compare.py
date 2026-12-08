@@ -324,7 +324,9 @@ def compare(cfg: dict, base: dict, broken: dict, cand: dict, diff: str, referenc
             unavailable.append(f"the head does not show {len(unfound)} broken theorem(s) as stubbed in the broken "
                                f"state (e.g. {unfound[0]}): it is not the head of this stubbed state")
         if stubs is not None and head_sources is not None:
-            mine = {f"{s['file']}::{scope.short(s['key'])}" for s in found}
+            # By the whole key (`name#n` too): with the `#n` dropped, two stubs of one name in a file
+            # (dalek's per-configuration copies) were one, and the lists never agreed (2026-12-07).
+            mine = {f"{s['file']}::{s['key']}" for s in found}
             if set(stubs) != mine:
                 unavailable.append("the pipeline's list of stubbed proofs disagrees with the stubs the gate found: "
                                    f"listed only {sorted(set(stubs) - mine)[:3]}, found only {sorted(mine - set(stubs))[:3]}")

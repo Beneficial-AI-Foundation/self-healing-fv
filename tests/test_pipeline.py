@@ -607,9 +607,22 @@ def toy_live(tmp_path_factory):
                                         .replace("def quad (x", "def quadruple (x"))
     git(repo, "commit", "-qam", "re-extract, renaming quad")
     mixed = git(repo, "rev-parse", "HEAD")
+    # branch `base3`, then `dupns`: one theorem stated in two namespaces of one file, as dalek states each
+    # per configuration (`«64bit-tables»`, `«32bit-tables»`, …); the re-extraction breaks both copies.
+    git(repo, "checkout", "-qb", "base3", base)
+    (repo / "Toy/Configs.lean").write_text("".join(
+        f"import Toy.Funs\n\n" * (ns == "A") + f"namespace {ns}\n\ntheorem double_cfg (x : Nat) : double x = x + x := by\n"
+        f"  unfold double\n  omega\n\nend {ns}\n\n" for ns in ("A", "B")))
+    (repo / "Toy.lean").write_text((repo / "Toy.lean").read_text() + "import Toy.Configs\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "one theorem in two namespaces")
+    git(repo, "checkout", "-qb", "dupns")
+    (repo / "Toy/Funs.lean").write_text((repo / "Toy/Funs.lean").read_text().replace(OLD_DOUBLE, NEW_DOUBLE))
+    git(repo, "commit", "-qam", "re-extract")
+    dupns = git(repo, "rev-parse", "HEAD")
     git(repo, "checkout", "-q", "main")
     return {"root": root, "repo": repo, "base": base, "head": head, "ok": ok, "bad": bad, "model": model,
-            "axiom": axiom, "cheat": cheat, "added": added, "mixed": mixed}
+            "axiom": axiom, "cheat": cheat, "added": added, "mixed": mixed, "dupns": dupns}
 
 
 def run_live(toy_live, monkeypatch, head, script, label, github=None, base="main"):
@@ -747,6 +760,20 @@ def test_a_theorem_the_pr_added_whose_proof_fails_is_escalated(toy_live, monkeyp
     d = rep["delivery_diff"]  # the same file as pr_new: its stub must not show, even as context
     assert d and "sorry" not in d, d
     applies_to(toy_live, toy_live["added"], d, "added")
+
+
+def test_one_theorem_in_two_namespaces_is_two_broken_theorems(toy_live, monkeypatch):
+    """dalek's Aeneas bump (2026-12-04): a theorem stated once per configuration namespace in one file is
+    keyed `name`, `name#2`, … The second copy was taken for a theorem the PR added (the key compared
+    without its `#n`), so it was escalated `added-by-pr` and never repaired. Matched by full name now."""
+    fix = ("done", ":= by\n  unfold double\n  simp only [List.sum_cons, List.sum_nil]\n  omega", None)
+    script = {**GOOD, "double_cfg": fix, "double_cfg#2": fix}
+    rep, md, agent = run_live(toy_live, monkeypatch, toy_live["dupns"], script, "dupns", base="base3")
+    assert not [e for e in rep["escalations"] if e["outcome"] == "added-by-pr"], rep["escalations"]
+    assert {e["decl"]: e["theorem"] for e in rep["repairs"] if e["file"] == "Toy/Configs.lean"} == \
+        {"double_cfg": "A.double_cfg", "double_cfg#2": "B.double_cfg"}
+    assert sorted(c[0] for c in agent.calls) == ["double_cfg", "double_cfg#2", "double_even", "double_spec"]
+    assert rep["verdict"] == "accepted", json.dumps(rep["gate"])[:3000]
 
 
 def test_mixed_change_repairs_what_it_can_and_escalates_the_rest(toy_live, monkeypatch):

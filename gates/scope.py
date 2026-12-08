@@ -88,22 +88,61 @@ def full_name(snapshot: dict, file: str, key: str) -> str | None:
 def broken_set(base: dict, broken: dict) -> list[dict]:
     """Theorems the triggering change broke: stubbed (`:= by sorry`) in the stubbed broken state,
     with a different body at the base. In replay the non-extracted sources of base and broken
-    state are otherwise identical. TODO(§4.2, live mode): derive from S2's own stub record."""
+    state are otherwise identical. TODO(§4.2, live mode): derive from S2's own stub record.
+
+    A stub and its base version are paired by full name when Lean names the stub (2026-12-07):
+    a key (`name#n`, the n-th declaration of that name in the file) pairs by position, and dalek
+    states one theorem per configuration namespace in one file, so a PR that adds a copy above the
+    others would pair it with another copy's base version and make it a repair target. A base
+    declaration that cannot be named, with the stub's written name, leaves the pairing undecided
+    (`problem`), never guessed. A stub in a module without records pairs by key, as before."""
     out = []
     for file, text in broken["sources"].items():
         before = base["sources"].get(file)
         if before is None:
             continue
-        b = {d["key"]: d for d in leandecls.parse(before)[0]}
+        bdecls = leandecls.parse(before)[0]
+        b = {d["key"]: d for d in bdecls}
+        observed = broken.get("modules", {}).get(module_of(file, broken.get("src_dirs"))) == "observed"
+        named = None  # {name without a private prefix: base declaration}, and the base's unnamed ones
         for d in leandecls.parse(text)[0]:
-            if d["body"] == STUB and d["key"] in b and b[d["key"]]["body"] != STUB:
-                observed = broken.get("modules", {}).get(module_of(file, broken.get("src_dirs"))) == "observed"
-                name, problem = resolve(broken, file, d["key"]) if observed else (None, None)
+            if d["body"] != STUB:
+                continue
+            name, problem = resolve(broken, file, d["key"]) if observed else (None, None)
+            if name is not None:
+                if named is None:
+                    named, unnamed = {}, []
+                    for bd in bdecls:
+                        n, _ = resolve(base, file, bd["key"])
+                        if n is None:
+                            unnamed.append(bd)
+                        else:
+                            named[public_name(n)] = bd
+                bd = named.get(public_name(name))
+                if bd is None:
+                    if any(u["name"] == d["name"] for u in unnamed):
+                        out.append({"file": file, "key": d["key"], "kind": d["kind"], "name": name,
+                                    "problem": f"`{d['key']}` ({file}): a declaration of that name at the base "
+                                               "cannot be named, so whether it is this one's base version is unknown"})
+                    continue  # no base version: a theorem the change added (§4.9, rule 6)
+                if bd["body"] != STUB:
+                    out.append({"file": file, "key": d["key"], "kind": d["kind"], "name": name})
+                continue
+            if d["key"] in b and b[d["key"]]["body"] != STUB:
                 if name is None and problem is None:  # no records there (a module that failed): the base's
                     name, problem = resolve(base, file, d["key"])
                 out.append({"file": file, "key": d["key"], "kind": d["kind"], "name": name,
                             **({"problem": problem} if problem else {})})
     return out
+
+
+def public_name(name: str) -> str:
+    """A full name without its `_private.<Mod>.0.` prefix, in whole parts (`leandecls.components`).
+    Within one module a name is declared once, private or not."""
+    parts = leandecls.components(name)
+    if parts and parts[0] == "_private" and "0" in parts[1:]:
+        parts = parts[parts.index("0", 1) + 1:]
+    return ".".join(f"«{p}»" for p in parts) if parts else name
 
 
 def derived_stubs(head_sources: dict[str, str], broken: dict) -> tuple[list[dict], list[str]]:
