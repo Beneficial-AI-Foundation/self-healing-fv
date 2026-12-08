@@ -25,7 +25,7 @@ The prototype replays historical cases locally and writes a report; it opens no 
 
 | Path | What it is |
 |---|---|
-| `shfv/` | The pipeline and CLI (`shfv repair`, `render`, `export`, `doctor`, `live-select`, `comment`, `collect`): replay a case or run on a live change, sweep, agent attempts, call the gate, write the report. `shfv/live.py` makes live case records and picks PRs for the live workflows; `shfv/comment.py` writes the Repair section into a PR's comment; `shfv/collect.py` keeps one row per target run in `data/live/`. `shfv/agents/` holds the agent adapters and the prompt. |
+| `shfv/` | The pipeline and CLI (`shfv repair`, `render`, `export`, `doctor`, `live-select`, `comment`, `collect`): replay a case or run on a live change, sweep, agent attempts, call the gate, write the report. `shfv/live.py` makes live case records and picks PRs for the live workflows; `shfv/comment.py` writes the Repair section into a PR's comment; `shfv/collect.py` keeps one row per target run in `data/live/`. `shfv/context.py` adds display-only context to a report from the case workspace (a failing Lake dependency, what waits on an escalation, protected copies of upstream code). `shfv/agents/` holds the agent adapters and the prompt. |
 | `gates/` | The gate (`gate snapshot`, `scope`, `compare`, `audit`, `diff`, `version`): model-free, deterministic. `StmtCanon.lean` is the vendored statement fingerprint. |
 | `mining/` | `mine_history.py`: finds candidate cases in a repo's git history. `repos.json` lists the repos. |
 | `replay/` | `replay_case.py` builds a case's broken state and records which theorems fail; `evaluate.py` scores replays; `export_results.py` writes `data/`; `generate_aeneas_upgrade.py` makes SymCrypt's generated cases. |

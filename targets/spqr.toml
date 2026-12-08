@@ -30,6 +30,16 @@ build_config = ["lakefile.toml", "lakefile.lean", "lean-toolchain", "lake-manife
                 "aeneas-config.yml", "translation-patches/", ".github/",
                 "HeaderLinter/", "HeaderLinter.lean", "SrcTranslated.lean"]
 
+# Repo-local copies of upstream code (report only; the gate never reads this): when one no longer
+# builds, the report names it as a copy and links the upstream file at the pin the change moved to.
+# It stays an escalation: the bot never edits a protected file (Dana's decision, 2026-12-07).
+[[copies]]
+path = "HeaderLinter/"
+upstream = "Mathlib's header linter"
+package = "mathlib"
+url = "https://github.com/leanprover-community/mathlib4/blob/{rev}/Mathlib/Tactic/Linter/Header.lean"
+note = "the configurable license line"
+
 [agent]
 adapter = "claude-code"
 model = "claude-opus-5-5"

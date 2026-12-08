@@ -157,6 +157,8 @@ uv run shfv repair --target dalek-lean-verify --base origin/master --head FETCH_
 | ⚠️ **needs a human** (`escalated`) | At least one theorem was not repaired. The report says why for each one. |
 | ⛔ **failed** | The run itself failed (setup, build environment, or gate unavailable). It says nothing about the proofs. |
 
+Within ⚠️, the headline says what stopped the run when that is not a proof: a Lake dependency that does not build ("Stopped at a dependency", with its pinned commit and a link to the failing file), errors outside theorem proofs, an ineligible case ("Not attempted"), a protected file that no longer builds (named as a copy of upstream code when the target config's `[[copies]]` says so, section 7), or statements that no longer type-check. An escalated statement or definition also says what waits on it: the modules that cannot be built until it is fixed, the declarations whose source names it, and how many declarations of the base depend on it.
+
 Per theorem, the outcome is one of:
 
 | Outcome | Meaning |
@@ -167,7 +169,7 @@ Per theorem, the outcome is one of:
 | `proof-hard` | No accepted repair within the budget. The reason is given: the agent gave up, a cap was reached, or the file did not build. |
 | `gate-rejected` | The agent repaired it, but the gate rejected the candidate. The reason quotes the gate's violation and says whether it was about this repair or about the candidate as a whole (one bad repair rejects all). |
 | `example-fails` | (An escalation.) An `example` whose proof fails. The bot repairs named theorems only. |
-| `blocked-on` | Waits on another theorem that must be fixed first. |
+| `blocked-on` | Waits on another theorem that must be fixed first, or the case is ineligible (the report's headline then says "Not attempted" and why, and lists these theorems once). |
 | `infrastructure-failure` | The agent or build environment failed before saying anything about the theorem. |
 | `gate-unavailable` | The gate could not decide (see section 6). Nothing is accepted, and nothing is held against the repair. |
 
@@ -327,6 +329,7 @@ A target repo is described by `targets/<repo>.toml`: `dalek-lean-verify`, `spqr`
 - `[budget]`: caps per theorem (cost in USD, minutes, turns), per run (cost, minutes; one deadline for the whole run), and `attempts_per_theorem`. Minutes mean the same for every agent and model; turns do not (Claude Code counts model API calls, Codex completed agent messages). A `[budget.<adapter>]` table overrides these for one agent adapter, and `false` turns a cap off: the shipped configs set `per_theorem_turns = false` and `per_theorem_usd = false` under `[budget.codex]`, so Codex is capped by minutes, and by `per_run_usd` between attempts. An adapter that cannot enforce a cap left on (the turn cap, or a dollar cap within a session when the model has a price) refuses to start unless you pass `--allow-unenforced-caps`. The caps are prototype guesses, to be set from pilot data.
 - `[prices."<model>"]`: USD per million tokens (input, output, cache read, 5-minute and 1-hour cache writes). Cost is computed from these for every adapter; the agent harness's own figure is only a cross-check. A model without an entry has cost "unknown" and no dollar cap. An entry with `upper_bound = true` holds rates that bound the true price from above (e.g. a model priced per request by prompt length, at its long-prompt rates); its cost is reported as "at most".
 - `[repair]`: `sweep = true` runs the no-model sweep before the agent.
+- `[[copies]]` (optional, report only; the gate never reads it): repo-local copies of upstream code, each with `path` (a file, or a directory ending in `/`), `upstream` (what it copies, in words), `package` (the Lake package whose pin gives the version), `url` (the upstream file, `{rev}` replaced by that package's new pin) and an optional `note` (the local changes to re-apply). When an escalated declaration is in a protected file under such a path, the report names it as a copy and links the upstream file. It stays an escalation: the bot never edits a protected file. SPQR's `HeaderLinter/`, a copy of Mathlib's header linter, is the example.
 
 ### Codex CLI
 

@@ -13,7 +13,8 @@ import os
 import re
 from collections import Counter
 
-from .report import audit_section, distinct_short_names, fence, fmt_s, gate_table, link, universe_only, usd
+from .report import (audit_section, copy_advice, dependency_stop, distinct_short_names, error_where, fence, fmt_s,
+                     gate_table, ineligible_reason, link, short_pin, universe_only, usd, waiting_words)
 
 DETAILS_LIMIT = 12000  # characters per folded block; the full report has the rest
 ROWS = 40  # rows per table
@@ -54,9 +55,7 @@ def pins_phrase(r: dict) -> str:
     bits = []
     for k, label in (("lean", "Lean"), ("aeneas", "Aeneas"), ("mathlib", "Mathlib")):
         if k in pins:
-            a, b = pins[k]
-            a, b = (a or "none"), (b or "none")
-            a, b = (a.split(":")[-1], b.split(":")[-1]) if k == "lean" else (a[:7], b[:7])
+            a, b = (short_pin(k, x) for x in pins[k])
             bits.append(f"{label} {a} → {b}")
     others = len([k for k in pins if k not in ("lean", "aeneas", "mathlib")])
     if others:
@@ -90,7 +89,8 @@ def human_items(r: dict) -> list[dict]:
         kind = "definition no longer type-checks" if e.get("definition") else KIND.get(e["outcome"], e["outcome"])
         errs = e.get("errors") or [""]
         out.append({"name": e["theorem"], "file": e.get("file"), "line": int(e["line"]) if str(e.get("line") or "").isdigit()
-                    else None, "kind": kind, "lean": errs[0], "outcome": e["outcome"]})
+                    else None, "kind": kind, "lean": errs[0], "outcome": e["outcome"],
+                    "protected": e.get("protected"), "copy_of": e.get("copy_of"), "waiting": e.get("waiting")})
     return out
 
 
@@ -132,7 +132,7 @@ def human_table(r: dict, items: list[dict]) -> list[str]:
     other = (r.get("live_analysis") or {}).get("other_errors") or []
     if other:
         rows += ["", f"Errors outside declarations ({len(other)}; no proof edit can fix these):", ""]
-        rows += [f"- `{where(e)}`: {code(e.get('msg'))}" for e in other[:10]]
+        rows += [f"- `{error_where(r, e)}`: {code(e.get('msg'))}" for e in other[:10]]
     return rows
 
 
@@ -219,8 +219,10 @@ def brief(r: dict, run_url: str, apply_cmd: str | None = None) -> str:
     if v == "no-break":
         out.append(f"{at}the head builds here, so no proof is broken and the bot did nothing.")
     else:
-        only_waiting = bool(waiting) and not fixed and not unrepaired  # then: "N proofs depend on them"
+        # then: "N proofs depend on them"; not when nothing was attempted (an ineligible case)
+        only_waiting = bool(waiting) and not fixed and not unrepaired and not ineligible_reason(r)
         broke = [plural(n_proofs, "proof")] if n_proofs and not only_waiting else []
+        broke += [f"the dependency `{n}`" for n in dependency_stop(r)]
         stmts = [i for i in items if i["outcome"] == "statement-must-change"]
         if stmts:
             broke.append(plural(len(stmts), "statement or definition", "statements and definitions"))
@@ -240,6 +242,17 @@ def brief(r: dict, run_url: str, apply_cmd: str | None = None) -> str:
         if any(i["outcome"] == "extraction-setup" for i in items):
             out += ["", "No proof can be repaired against extracted code that does not build. This usually means the "
                         "extraction or the hand-written models of external code need updating."]
+        if dep := dependency_stop(r):
+            out += ["", "**Stopped at a dependency:** " + "; ".join(
+                f"`{n}`" + (f" (at `{short_pin(n, d['rev'])}`)" if d.get("rev") else "") + " does not build"
+                for n, d in dep.items()) + ". Nothing that imports it can be checked; fix the dependency first, then "
+                "re-run."]
+        elif why := ineligible_reason(r):
+            out += ["", f"**Not attempted:** {why}, so no repair could be checked."]
+        for i in items:
+            if i.get("protected"):
+                out += ["", f"`{i['file']}` is protected ({i['protected'].replace('_', ' ')}): the bot never edits it. "
+                        + copy_advice(i)]
         if v == "partially-accepted":
             out += ["", "**CI stays red until the rest is fixed.** The patch has only the accepted repairs; apply it, "
                         "fix the rest, and push: the next push re-runs the bot."]
@@ -260,6 +273,8 @@ def brief(r: dict, run_url: str, apply_cmd: str | None = None) -> str:
         out += [""] + details("What the gate checked, and the patch", body)
     if items:
         out += ["", f"**Needs a human ({len(items)}):** {human_line(r, items)}", ""]
+        waits = [(i, w) for i in items if (w := waiting_words({"waiting": i.get("waiting")}))]
+        out += [f"Waiting on `{i['name'].rsplit('.', 1)[-1]}`: {w}." for i, w in waits[:3]] + ([""] if waits else [])
         out += details(f"The {len(items)}, with Lean's first error", human_table(r, items))
     if waiting:
         out += ["", f"**Waiting on {'those' if items or unrepaired else 'other broken proofs'} ({len(waiting)}):** "
