@@ -751,6 +751,8 @@ The same pipeline, started by a new Aeneas release instead of a failed PR. `shfv
 
 The bump job holds the model key and runs the target's scripts, so it has no write token. A separate publish job without the key pushes the branch (carried as a git bundle artifact) and opens the PR with a GitHub App token (§3.4, §9.3). `shfv bump` removes the GitHub token and the model key from the environment before any step runs, and passes the key to the repair alone.
 
+Decided (owner, 2026-12-07/08): the workflow starts in this repo and moves to a new BAIF repo when publishing starts, so the App key and the tracking issue never live with the tool. Weekly on Monday to the newest release with a new commit, plus dispatch for a given tag; the cron stays off until one dispatched run per target is worth posting unedited. The model key is the bot's own `SHFV_ANTHROPIC_API_KEY` (§9.3), the secret the targets' callers pass. The per-run cap is $30 per target. Bump PRs are drafts while anything is left for a human.
+
 ## 10. Related work and reuse
 
 **Agent harnesses for Lean verification of Rust.** *auto_verify_dalek* [AVD] removes every proof and internal spec from the verified curve25519-dalek, keeps the extracted code and top-level specs, and asks agents to rebuild the rest. Its harness runs a headless coding agent per node of the call graph, leaves first, and accepts work only through deterministic gates: scope, statement fingerprints, `sorry` accounting and an axiom whitelist. We reuse its gates (§4.5) and its per-node, leaves-first structure (§3.3, S4). The difference is the direction of trust: there the code is frozen and the agent writes specs, while here the specs are frozen and the code has changed under them.

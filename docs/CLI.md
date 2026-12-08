@@ -151,7 +151,7 @@ uv run shfv repair --target dalek-lean-verify --base origin/master --head FETCH_
 
 ```
 GH_TOKEN=$(gh auth token) uv run shfv bump --target spqr --repo <clone> --check      # detect only
-GH_TOKEN=$(gh auth token) uv run shfv bump --target spqr --repo <clone> --lean-threads 6 --per-run-usd 15
+GH_TOKEN=$(gh auth token) uv run shfv bump --target spqr --repo <clone> --lean-threads 6 --per-run-usd 30
 uv run shfv bump-comment runs/bump/*/bump.json > issue-comment.md                     # one run, several targets
 ```
 

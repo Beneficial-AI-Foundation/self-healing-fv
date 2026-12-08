@@ -7,8 +7,8 @@
 name: toolchain-bump
 
 on:
-  # Parked: the weekly cron ("41 2 * * 1") stays off until the owners agree on the trigger, the
-  # tracking issue and the App (docs/CLI.md, "Bump Aeneas").
+  # Parked: the weekly cron ("41 2 * * 1", Monday) stays off until one dispatched run per target
+  # gives a PR body and issue comment worth posting unedited (docs/CLI.md, "Bump Aeneas").
   workflow_dispatch:
     inputs:
       target:
@@ -20,13 +20,13 @@ on:
         required: false
         default: ""
       agent:
-        description: "Run the repair agent (uses the ANTHROPIC_API_KEY secret). Off: the no-model sweep only"
+        description: "Run the repair agent (uses the SHFV_ANTHROPIC_API_KEY secret). Off: the no-model sweep only"
         type: boolean
         default: true
       per_run_usd:
         description: "Per-run cost cap of each target's repair, USD"
         required: true
-        default: "15"
+        default: "30"
 
 permissions:
   contents: read
@@ -114,8 +114,13 @@ jobs:
       - name: Bump, extract, build, repair
         env:
           GITHUB_TOKEN: ${{ github.token }}  # read releases; shfv bump drops it before running anything
-          ANTHROPIC_API_KEY: ${{ inputs.agent && secrets.ANTHROPIC_API_KEY || '' }}
+          # The bot's own key (the self-healing-fv Console workspace, its own spend limit), the
+          # secret the targets' callers pass too; the adapter reads it as ANTHROPIC_API_KEY.
+          ANTHROPIC_API_KEY: ${{ inputs.agent && secrets.SHFV_ANTHROPIC_API_KEY || '' }}
         run: |
+          if [ "$AGENT" = "true" ] && [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::agent is on but the SHFV_ANTHROPIC_API_KEY secret is not set"; exit 1
+          fi
           args=(--target "$TARGET" --repo "$RUNNER_TEMP/target" --to "$TO" --per-run-usd "$PER_RUN_USD"
                 --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/out")
           if [ "$AGENT" = "true" ]; then args+=(--auth api-key); else args+=(--no-agent); fi
