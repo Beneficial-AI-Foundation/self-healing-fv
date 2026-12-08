@@ -37,11 +37,15 @@
 
 Usage (needs the package's LEAN_PATH, so always via `lake env`):
 
-  lake env lean --run gates/StmtCanon.lean --import M1,M2,.. --module M1,M2,.. [--reference-closures]
+  lake env lean --run gates/StmtCanon.lean --import M1,M2,.. --module M1,M2,.. [--audited M3,..]
+    [--duplicates] [--reference-closures]
 
 `--import` lists the modules to load (those that built). `--module` lists the modules whose
 user-facing declarations are audited (auxiliaries such as `proof_N`, `match_N`, `eq_N` and
-instance helpers are dropped; `_private` names are kept). Emits one JSON line per declaration:
+instance helpers are dropped; `_private` names are kept). `--audited` adds modules that count as
+audited in `uses` without being reported (a module run in its own environment, self-healing-fv
+DESIGN.md §4.5). `--duplicates` first emits `{"duplicate", "modules"}` for every name that two or
+more loaded modules declare (`duplicateNames`). Emits one JSON line per declaration:
 
   { "name", "kind", "module",
     "written":    whether the declaration has a source range (false: added by a tactic),
@@ -251,6 +255,25 @@ def moduleDecls (env : Environment) (mod : Name) : Array Name :=
   | some idx =>
     (env.header.moduleData[idx.toNat]!.constNames.filter fun n => !isAuxiliary n env)
 
+/-- Names that two or more loaded modules declare, with those modules (self-healing-fv: DESIGN.md
+§4.5, one name declared in several modules). Lean imports two theorems of one name and one type
+together and keeps one constant, whose value is the copy loaded last and whose module is the one
+loaded first (`Environment.lean`, `subsumesInfo`), so a record made here for such a name may describe
+the other copy. Read from each module's own list of declarations, never from that one constant.
+Auxiliaries (`isAuxiliary`) are left out, as from the records: Lean makes `f.eq_1`, `congr_simp` and
+`_simp_N` lemmas on demand in each module that needs them, the same lemma from the same declaration
+(dalek's Mathlib, Aeneas and core have hundreds). -/
+def duplicateNames (env : Environment) : Array (Name × Array Name) := Id.run do
+  let mut seen : Std.HashMap Name (Array Name) := {}
+  for i in [0:env.header.moduleData.size] do
+    let m := env.header.moduleNames[i]!
+    for n in env.header.moduleData[i]!.constNames do
+      let ms := seen.getD n #[]
+      unless ms.back? == some m do
+        seen := seen.insert n (ms.push m)
+  return seen.fold (init := #[]) fun acc n ms =>
+    if ms.size > 1 && !isAuxiliary n env then acc.push (n, ms) else acc
+
 /-! ### Closure facts, memoized over the whole constant graph -/
 
 structure Info where
@@ -457,11 +480,15 @@ unsafe def main (args : List String) : IO Unit := do
   let mut modules : Array Name := #[]
   let mut rest := args
   let mut reference := false
+  let mut alsoAudited : Array Name := #[]
+  let mut duplicates := false
   while true do
     match rest with
     | "--import" :: v :: r => imports := imports ++ splitNames v; rest := r
     | "--reference-closures" :: r => reference := true; rest := r
     | "--module" :: v :: r => modules := modules ++ splitNames v; rest := r
+    | "--audited" :: v :: r => alsoAudited := alsoAudited ++ splitNames v; rest := r
+    | "--duplicates" :: r => duplicates := true; rest := r
     | [] => break
     | a :: _ => throw <| IO.userError s!"unexpected argument {a}"
   if imports.isEmpty then throw <| IO.userError "--import is required"
@@ -474,7 +501,11 @@ unsafe def main (args : List String) : IO Unit := do
     if env.getModuleIdx? m |>.isNone then
       throw <| IO.userError s!"--module {m}: not in the imported environment"
     decls := decls ++ moduleDecls env m
-  let audited : Std.HashSet Name := modules.foldl (init := {}) fun s m => s.insert m
+  let audited : Std.HashSet Name := (modules ++ alsoAudited).foldl (init := {}) fun s m => s.insert m
+  if duplicates then
+    for (n, ms) in duplicateNames env do
+      IO.println (Json.mkObj [("duplicate", toString n),
+                              ("modules", Json.arr (ms.map fun m => Json.str (toString m)))]).compress
   let core ← coreNative env sysroot audited
   let act : CoreM Unit := do
     let tarjan ← IO.mkRef ({} : Tarjan)

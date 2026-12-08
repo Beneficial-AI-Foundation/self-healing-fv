@@ -184,6 +184,12 @@ theorem eqnForm : ∀ n : Nat, n + 0 = n := fun
 """
 BODY_D = BODY_C.replace("/-- Doc. -/", "/-- Docs. -/")
 BODY_E = BODY_C.replace("n + 0 = n := fun\n", "n + 0 = n\n")
+# One name declared in two modules (DESIGN.md §4.5, upstream curve25519-dalek): Lean imports two
+# theorems of one name and one type together and keeps one constant. `--duplicates` reports the name
+# from each module's own declarations; `--audited` counts modules in `uses` that are not reported.
+DUP_A = "theorem dup_lemma (x : Nat) : x + 0 = x := by\n  omega\n"
+DUP_B = "theorem dup_lemma (x : Nat) : x + 0 = x := by\n  simp\n"
+DUP_TOP = "import DupA\nimport DupB\n\ntheorem top_uses (x : Nat) : x + 0 = x := dup_lemma x\n"
 
 
 def version(toolchain: str) -> tuple[int, int]:
@@ -198,7 +204,8 @@ def check(toolchain: str) -> dict:
         root = Path(d)
         (root / "lean-toolchain").write_text(f"leanprover/lean4:{toolchain}\n")
         mod = version(toolchain) >= MODULE_FROM
-        libs = ["Probe", "Top", "Meta", "Ranges", "BodyK", "BodyC", "BodyD", "BodyE"] + (["MProbe"] if mod else [])
+        libs = ["Probe", "Top", "Meta", "Ranges", "BodyK", "BodyC", "BodyD", "BodyE", "DupA", "DupB", "DupTop"] \
+            + (["MProbe"] if mod else [])
         (root / "lakefile.toml").write_text(f'name = "probe"\ndefaultTargets = {json.dumps(libs)}\n'
                                             + "".join(f'\n[[lean_lib]]\nname = "{n}"\n' for n in libs))
         (root / "Probe.lean").write_text(PROBE)
@@ -207,7 +214,8 @@ def check(toolchain: str) -> dict:
         (root / "Top.lean").write_text(TOP)
         (root / "Meta.lean").write_text(META)
         (root / "Ranges.lean").write_text(RANGES + (RANGES_PUBLIC if mod else ""))
-        for name, text in (("BodyK", BODY_K), ("BodyC", BODY_C), ("BodyD", BODY_D), ("BodyE", BODY_E)):
+        for name, text in (("BodyK", BODY_K), ("BodyC", BODY_C), ("BodyD", BODY_D), ("BodyE", BODY_E),
+                           ("DupA", DUP_A), ("DupB", DUP_B), ("DupTop", DUP_TOP)):
             (root / f"{name}.lean").write_text(text)
         (root / "Bad.lean").write_text(BAD)
         b = subprocess.run(["lake", "build"], cwd=root, capture_output=True, text=True)
@@ -258,6 +266,21 @@ def check(toolchain: str) -> dict:
         rrecs = {r["name"]: r for r in map(json.loads, (l for l in y.stdout.splitlines() if l.startswith("{")))}
         row["ranges"] = {n: (r["range"][0], r["range"][2]) if r.get("range") else None for n, r in rrecs.items()}
         row["ranges_want"] = {**RANGES_WANT, **(RANGES_PUBLIC_WANT if mod else {})}
+        dup = {}
+        for label, args in (("shared", ["--import", "DupTop", "--module", "DupA,DupB", "--duplicates"]),
+                            ("alone", ["--import", "DupB", "--module", "DupB"]),
+                            ("top", ["--import", "DupTop", "--module", "DupTop"]),
+                            ("top-audited", ["--import", "DupTop", "--module", "DupTop", "--audited", "DupA,DupB"])):
+            w = subprocess.run(["lake", "env", "lean", "--run", str(STMTCANON), *args], cwd=root, capture_output=True,
+                               text=True)
+            if w.returncode != 0:
+                row["error"] = row.get("error") or f"StmtCanon (dup, {label}): {(w.stderr or w.stdout).strip()[-400:]}"
+            got = [json.loads(x) for x in w.stdout.splitlines() if x.startswith("{")]
+            dup[label] = sorted(f"duplicate {r['duplicate']} {r['modules']}" if "duplicate" in r else
+                                f"{r['name']}" + (f" {r['module']}" if label != "shared" else "")
+                                + (f" uses={r['uses']}" if label.startswith("top") else "") for r in got
+                                if r.get("duplicate", "dup_lemma") == "dup_lemma")  # core Lean has its own
+        row["dup"] = dup
         body = {}
         for name in ("BodyK", "BodyC", "BodyD", "BodyE"):
             z = subprocess.run(["lake", "env", "lean", "--run", str(STMTCANON), "--import", name, "--module", name],
@@ -322,6 +345,14 @@ def problems(row: dict) -> list[str]:
              if (row.get("ranges") or {}).get(n) != want}
     if wrong:
         out.append(f"ranges (start, end line): got {wrong}, want {[(n, row['ranges_want'][n]) for n in wrong]}")
+    # In the shared environment both lines describe the one constant Lean kept (which module it
+    # names is not asserted: the gate does not rely on it).
+    want_dup = {"shared": ["dup_lemma", "dup_lemma", "duplicate dup_lemma ['DupA', 'DupB']"],
+                "alone": ["dup_lemma DupB"],
+                "top": ["top_uses DupTop uses=[]"],
+                "top-audited": ["top_uses DupTop uses=['dup_lemma']"]}
+    if row.get("dup") != want_dup:
+        out.append(f"one name in two modules: got {row.get('dup')}, want {want_dup}")
     if set(row.get("meta_records") or []) != META_RECORDS:
         out.append(f"metaprogram helpers: records {row.get('meta_records')}, want {sorted(META_RECORDS)}")
     if "Probe" not in (row["deps_top"] or []) or not row["deps_bad_error"]:

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from .leandecls import MODIFIERS, NAME, components, is_record_of, parse, strip_comments
+from .leandecls import MODIFIERS, NAME, components, is_record_of, parse, split_key, strip_comments
 from .snapshot import module_of
 
 # Every declaration modifier Lean accepts (leandecls.MODIFIERS): a `public theorem` that this parse
@@ -170,7 +170,9 @@ def missing(snapshot: dict, skip_modules: set[str] | frozenset = frozenset()) ->
                 continue
             around = [d for d in ds if d["line"] <= line <= d["end_line"]]
             parents = [p for d in around for p in by_line.get((mod, d["line"]), [])]
-            if any(n.startswith(p + ".") for p in parents):
+            # A child of a declaration on this line (a `where` helper), compared without the
+            # `//<module>` qualifier of a name several modules declare (both are this module's).
+            if any(split_key(n)[0].startswith(split_key(p)[0] + ".") for p in parents):
                 continue
             if any(owned_by(n, written_name(d)) for d in around if not d["name"] or d["name"].startswith("<")):
                 continue  # the own record (or a child) of a declaration whose name is on a later line
