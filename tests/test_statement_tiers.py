@@ -756,7 +756,7 @@ def write_side(tmp_path: Path, name: str, s: dict) -> Path:
 
 
 def fake_view(records: dict, mismatch: bool = False):
-    def view(tree, modules, names, timeout_s=0):
+    def view(tree, modules, names, **_):
         side = "base" if Path(tree).name == "base" else "head"
         return {n: {"name": n, "canon": records[side][n]["canon"] + (" " if mismatch else ""),
                     "canon_noinst": records[side][n]["canon_noinst"], "type_consts": records[side][n]["type_consts"]}
@@ -797,6 +797,47 @@ def test_a_tree_changed_since_its_snapshot_is_not_read(tmp_path, monkeypatch, ed
     st.classify(a, B, H)
     assert a["statements_changed"][0]["tier"] == "read"
     assert "gone or has changed" in a["statement_tiers"]["error"]
+
+
+def fake_lean(monkeypatch, fail, seconds: float = 0.0) -> list[list[str]]:
+    """Stand in for `lake env lean --run InstanceView`: record each run's modules, and fail a group
+    with the stderr `fail(group)` gives (None: succeed with one record per module)."""
+    from gates import proc
+    runs = []
+
+    def run(cmd, cwd, env=None, timeout=None, **_):
+        group = cmd[cmd.index("--import") + 1].split(",")
+        runs.append(group)
+        if seconds:
+            import time
+            time.sleep(seconds)
+        err = fail(group)
+        if err is not None:
+            return proc.Result(1, "", err)
+        return proc.Result(0, "".join(json.dumps({"name": m, "canon": "(b0)"}) + "\n" for m in group), "")
+    monkeypatch.setattr(st.proc, "run", run)
+    return runs
+
+
+CONFLICT = "error: import A failed, environment already contains 'x' from B"
+
+
+def test_only_an_import_conflict_splits_the_modules(tmp_path, monkeypatch):
+    mods = ["A", "B", "C", "D"]
+    runs = fake_lean(monkeypatch, lambda g: "error: unknown package 'Mathlib'")
+    assert st.view(tmp_path, mods, mods) == {} and len(runs) == 1  # any other failure: one run, nothing read
+    runs = fake_lean(monkeypatch, lambda g: CONFLICT if len(g) > 1 else None)
+    assert set(st.view(tmp_path, mods, mods)) == set(mods) and len(runs) == 7  # split down to single modules
+
+
+def test_the_lean_runs_are_capped_in_number_and_time(tmp_path, monkeypatch):
+    mods = [f"M{i}" for i in range(64)]
+    runs = fake_lean(monkeypatch, lambda g: CONFLICT if len(g) > 1 else None)
+    got = st.view(tmp_path, mods, mods)
+    assert len(runs) == st.MAX_RUNS and len(got) < 8  # the rest stay unread (so in `read`)
+    runs = fake_lean(monkeypatch, lambda g: CONFLICT, seconds=0.2)
+    st.view(tmp_path, mods, mods, budget_s=0.5)
+    assert 2 <= len(runs) <= 4  # stops once the time is spent
 
 
 # ------------------------------------------------------------------ real Lean (InstanceView)

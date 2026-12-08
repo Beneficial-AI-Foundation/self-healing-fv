@@ -36,6 +36,7 @@ import hashlib
 import json
 import re
 import tempfile
+import time
 from pathlib import Path
 
 from gates import proc  # the bounded-subprocess helper, not gate logic
@@ -624,20 +625,35 @@ def lake_tree(snap: dict) -> Path | None:
     return tree
 
 
-def view(tree: Path, modules: list[str], names: list[str], timeout_s: int = 1800) -> dict[str, dict]:
+# Modules that each build but cannot be loaded into one environment (gates/snapshot.py, the same
+# message): the only failure worth splitting a group for.
+IMPORT_CONFLICT_RE = re.compile(r"import .* failed, environment already contains|environment already contains")
+# Display only, so bounded: at most this many Lean runs and this many seconds per side, after which
+# the statements not yet read stay in `read`. One run (one Mathlib import) took 10–15 s on
+# elliptic-curve.
+MAX_RUNS = 8
+BUDGET_S = 600
+
+
+def view(tree: Path, modules: list[str], names: list[str], budget_s: float = BUDGET_S,
+         max_runs: int = MAX_RUNS) -> dict[str, dict]:
     """InstanceView's records for `names`, importing `modules` from the built `tree`. Modules that
-    cannot be loaded together are split in halves, as the snapshot does; a group that still fails
-    gives no records (their statements stay in `read`)."""
+    cannot be loaded together are split in halves, as the snapshot does; any other failure, a group
+    that still fails, or running out of runs or time gives no records for what is left (those
+    statements stay in `read`)."""
     out: dict[str, dict] = {}
+    deadline = time.monotonic() + budget_s
     with tempfile.TemporaryDirectory() as td:
         nf = Path(td) / "names.txt"
         nf.write_text("".join(n + "\n" for n in names))
-        todo = [sorted(set(modules))]
-        while todo:
+        todo, runs = [sorted(set(modules))], 0
+        while todo and runs < max_runs and (left := deadline - time.monotonic()) > 0:
             group = todo.pop()
+            runs += 1
             p = proc.run(["lake", "env", "lean", "--run", str(INSTANCE_VIEW), "--import", ",".join(group),
-                          "--names", str(nf)], tree, timeout=timeout_s)
-            if p.returncode != 0 and not p.timed_out and len(group) > 1:
+                          "--names", str(nf)], tree, timeout=left)
+            if p.returncode != 0 and not p.timed_out and len(group) > 1 \
+                    and IMPORT_CONFLICT_RE.search(p.stderr + p.stdout):
                 todo += [group[:len(group) // 2], group[len(group) // 2:]]
                 continue
             for line in p.stdout.splitlines():
