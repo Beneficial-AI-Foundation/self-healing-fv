@@ -25,7 +25,7 @@ The prototype replays historical cases locally and writes a report; it opens no 
 
 | Path | What it is |
 |---|---|
-| `shfv/` | The pipeline and CLI (`shfv repair`, `render`, `export`, `doctor`, `live-select`, `comment`, `collect`): replay a case or run on a live change, sweep, agent attempts, call the gate, write the report. `shfv/live.py` makes live case records and picks PRs for the live workflows; `shfv/comment.py` writes the Repair section into a PR's comment; `shfv/collect.py` keeps one row per target run in `data/live/`. `shfv/context.py` adds display-only context to a report from the case workspace (a failing Lake dependency, what waits on an escalation, protected copies of upstream code). `shfv/agents/` holds the agent adapters and the prompt. |
+| `shfv/` | The pipeline and CLI (`shfv repair`, `render`, `export`, `doctor`, `live-select`, `comment`, `collect`): replay a case or run on a live change, sweep, agent attempts, call the gate, write the report. `shfv/live.py` makes live case records and picks PRs for the live workflows; `shfv/comment.py` writes the Repair section into a PR's comment; `shfv/collect.py` keeps one row per target run in `data/live/`. `shfv/context.py` adds display-only context to a report from the case workspace (a failing Lake dependency, what waits on an escalation, protected copies of upstream code). `shfv/statement_tiers.py` sorts the audit's statement changes into read / skim / spot-check for the report, from `shfv/lean/InstanceView.lean` run on the built trees (display only, `docs/DESIGN.md` §4.7). `shfv/agents/` holds the agent adapters and the prompt. |
 | `gates/` | The gate (`gate snapshot`, `scope`, `compare`, `audit`, `diff`, `version`): model-free, deterministic. `StmtCanon.lean` is the vendored statement fingerprint. |
 | `mining/` | `mine_history.py`: finds candidate cases in a repo's git history. `repos.json` lists the repos. |
 | `replay/` | `replay_case.py` builds a case's broken state and records which theorems fail; `evaluate.py` scores replays; `export_results.py` writes `data/`; `generate_aeneas_upgrade.py` makes SymCrypt's generated cases. |
@@ -47,7 +47,7 @@ uv run pytest tests/test_report.py
 
 Gate tests on a real dalek tree run only when `SHFV_DALEK_TREE` points at a built checkout (see `tests/gate/conftest.py`). Run the tests before every commit that touches `shfv/` or `gates/`.
 
-The gate's Lean helpers (`gates/StmtCanon.lean`, `gates/Deps.lean`) must compile on every toolchain the targets use. Check them with `SHFV_LEAN_TOOLCHAINS=all uv run pytest tests/gate/test_lean_helpers.py` (or `uv run python -m tests.gate.test_lean_helpers` for a table) after changing a helper, and add a toolchain to its list when a target bumps Lean.
+The gate's Lean helpers (`gates/StmtCanon.lean`, `gates/Deps.lean`) and the report's (`shfv/lean/InstanceView.lean`) must compile on every toolchain the targets use. Check them with `SHFV_LEAN_TOOLCHAINS=all uv run pytest tests/gate/test_lean_helpers.py` (or `uv run python -m tests.gate.test_lean_helpers` for a table) after changing a helper, and add a toolchain to its list when a target bumps Lean.
 
 ## The gate is the trusted core
 

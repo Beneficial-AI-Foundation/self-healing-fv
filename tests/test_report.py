@@ -134,6 +134,57 @@ def test_audit_lists_universe_only_changes_last_and_says_when_coverage_is_incomp
     assert "Coverage incomplete" not in render(minimal_report(audit=audit))
 
 
+def tiered_audit():
+    """elliptic-curve's Mathlib bump in small: one statement to read, one to skim, five to spot-check
+    (shfv/statement_tiers.py, DESIGN.md §4.7)."""
+    swap = {"removed": ["Polynomial.commRing"], "added": ["AddMonoidAlgebra.commRing"]}
+    stmts = [{"decl": "W.real", "module": "M", "before": "x ≤ y", "after": "x < y", "tier": "read"},
+             {"decl": "W.moved", "module": "M", "before": "p", "after": "p", "tier": "skim",
+              "tier_reasons": ["it moved to another line of its file"], "instance_change": swap}]
+    stmts += [{"decl": f"W.same{i}", "module": "M", "before": f"q{i}", "after": f"q{i}", "tier": "spot-check",
+               "instance_change": swap} for i in range(5)]
+    return {"outcome": "changed", "summary": {"statements_changed": 7, "definitions_changed": 0, "removed": 0},
+            "axioms_changed": [], "statements_changed": stmts,
+            "statement_tiers": {"read": 1, "skim": 1, "spot-check": 5}}
+
+
+def test_audit_groups_statements_by_how_closely_to_read_them():
+    md = render(minimal_report(audit=tiered_audit()))
+    assert "changed 7 theorem statement(s) (1 to read, 1 to skim, 5 to spot-check; see below)" in md
+    # Each group says what it means and why that much attention is enough, before its list.
+    read, skim, spot = (md.index(f"**{t} (") for t in ("Read each one", "Skim", "Spot-check a few"))
+    assert read < md.index("W.real") < skim < md.index("W.moved") < spot < md.index("W.same0")
+    assert "A weakened spec looks like this" in md and "checking a few is enough" in md
+    assert "skim because it moved to another line of its file" in md
+    assert "`Polynomial.commRing` → `AddMonoidAlgebra.commRing`" in md
+    assert "Most common constants that left: `Polynomial.commRing` (5)" in md
+    # A few spot-check statements are printed in full; the rest are named.
+    assert md.count("**`W.same") == 3 and "And 2 more: `same3`, `same4`" in md
+    assert "re-route" not in md.lower()
+
+
+def test_audit_without_tiers_lists_statements_as_before():
+    a = tiered_audit()
+    for x in a["statements_changed"]:
+        x.pop("tier"), x.pop("tier_reasons", None), x.pop("instance_change", None)
+    del a["statement_tiers"]
+    md = render(minimal_report(audit=a))
+    assert "Statements changed (7)" in md and "to spot-check" not in md
+    a["statement_tiers"] = {"read": 7, "skim": 0, "spot-check": 0, "error": "the snapshots are missing"}
+    md = render(minimal_report(audit=a))
+    assert "Statements changed (7)" in md and "Not sorted by how closely to read them: the snapshots are missing" in md
+
+
+def test_brief_counts_the_tiers_with_the_statements():
+    from shfv.brief import audit_line
+    a = tiered_audit()
+    assert "7 statements changed (1 to read, 1 to skim, 5 to spot-check)" in audit_line(minimal_report(audit=a))[0]
+    a["definitions_changed"] = [{"decl": "d", "module": "M"}]
+    a["summary"]["definitions_changed"] = 1
+    assert ("7 statements and 1 definition changed (statements: 1 to read, 1 to skim, 5 to spot-check)"
+            in audit_line(minimal_report(audit=a))[0])
+
+
 def test_a_multi_line_agent_command_stays_on_the_live_line():
     import io
     from shfv.progress import Progress

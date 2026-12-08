@@ -1,5 +1,6 @@
 """The gate's Lean helpers (`gates/StmtCanon.lean`, `gates/Deps.lean`) on every Lean toolchain the
-targets and replay cases use (DESIGN.md §4.5, *Facts from Lean instead of text*).
+targets and replay cases use (DESIGN.md §4.5, *Facts from Lean instead of text*), and the report's
+(`shfv/lean/InstanceView.lean`, the statement tiers, §4.7).
 
 A helper that does not compile on a toolchain leaves every snapshot there without records: it fails
 closed, but no case on that toolchain can be decided (Lean 4.35 has no `Lean.ofReduceBool`; found by
@@ -25,12 +26,16 @@ from pathlib import Path
 import pytest
 
 from gates.snapshot import DEPS, STMTCANON
+from shfv import statement_tiers as st
+from shfv.statement_tiers import INSTANCE_VIEW
 
 # Every toolchain of the targets and the replayed cases (range probe, 2026-11-03).
-TOOLCHAINS = ["v4.21.0", "v4.24.0", "v4.25.2", "v4.28.0-rc1", "v4.30.0-rc2", "v4.31.0", "v4.35.0-rc4", "v4.35.0", "v4.36.0-rc2"]
+TOOLCHAINS = ["v4.21.0", "v4.24.0", "v4.25.2", "v4.28.0-rc1", "v4.30.0-rc2", "v4.31.0", "v4.35.0-rc4", "v4.35.0", "v4.36.0-rc2", "v4.36.0"]
 
 PROBE = """\
 theorem plain_thm : 1 + 1 = 2 := rfl
+
+theorem inst_thm (a b : Nat) : a + b = b + a := Nat.add_comm a b
 
 def plain_def (n : Nat) : Nat := n + 1
 
@@ -221,6 +226,18 @@ def check(toolchain: str) -> dict:
         row["nd_axioms"] = recs.get("nd", {}).get("axioms")
         row["crafted_axioms"] = recs.get("uses_crafted", {}).get("axioms")
         row["crafted_native"] = recs.get("uses_crafted", {}).get("native_axioms")
+        (root / "names.txt").write_text("plain_thm\ninst_thm\nno_such\n")
+        v = subprocess.run(["lake", "env", "lean", "--run", str(INSTANCE_VIEW), "--import", "Probe",
+                            "--names", str(root / "names.txt")], cwd=root, capture_output=True, text=True)
+        if v.returncode != 0:
+            row["error"] = row.get("error") or f"InstanceView: {(v.stderr or v.stdout).strip()[-400:]}"
+        views = {r["name"]: r for r in map(json.loads, (x for x in v.stdout.splitlines() if x.startswith("{")))}
+        row["instance_view"] = {
+            n: {"same_canon": views.get(n, {}).get("canon") == recs.get(n, {}).get("canon"),
+                "noinst": views.get(n, {}).get("canon_noinst"),
+                "erases": st.erases(recs.get(n, {}).get("canon", ""), views.get(n, {}).get("canon_noinst") or ""),
+                "consts": views.get(n, {}).get("type_consts")} for n in ("plain_thm", "inst_thm")}
+        row["instance_view_missing"] = views.get("no_such", {}).get("error")
         if mod:
             m = subprocess.run(["lake", "env", "lean", "--run", str(STMTCANON), "--import", "MProbe",
                                 "--module", "MProbe"], cwd=root, capture_output=True, text=True)
@@ -271,7 +288,7 @@ def problems(row: dict) -> list[str]:
     want = {"plain_thm", "plain_def", "Foo.inj", "nd", "uses_crafted", "crafted._native.native_decide.ax_9"}
     if not want <= set(row["records"]):
         out.append(f"records missing: {sorted(want - set(row['records']))}")
-    if row["lines"].get("plain_thm") != 1 or row["lines"].get("Foo.inj") != 5:
+    if row["lines"].get("plain_thm") != 1 or row["lines"].get("Foo.inj") != 7:
         out.append(f"lines: {row['lines']}")
     native = row["nd_native"] or []
     if not native or not all(a == "Lean.ofReduceBool" or a.startswith("nd._native.") for a in native) \
@@ -289,6 +306,12 @@ def problems(row: dict) -> list[str]:
         r = row["module"]["uses_private"]
         if "_private.MProbe.0.mnd2._native.native_decide.ax_9" not in (r["axioms"] or []) or r["native"]:
             out.append(f"module crafted: axioms {r['axioms']}, native {r['native']}")
+    iv = row.get("instance_view") or {}
+    inst = iv.get("inst_thm") or {}
+    if not all(x["same_canon"] and x["erases"] for x in iv.values()) or "(inst" not in (inst.get("noinst") or "") \
+            or ["instHAdd", "Init.Prelude"] not in (inst.get("consts") or []) \
+            or row.get("instance_view_missing") != "not found":
+        out.append(f"InstanceView: {iv}, missing name {row.get('instance_view_missing')}")
     if row.get("body_c") != ([], []):
         out.append(f"repaired proofs (`:= by`, term, `:= fun` alternatives): {row.get('body_c')}")
     if not (row.get("body_d") or [[]])[0] or not any("outside its proof" in v["msg"] for v in row["body_d"][0]):
