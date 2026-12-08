@@ -1,0 +1,655 @@
+"""Scheduled Aeneas updates (DESIGN.md §9.7): bump a target's Aeneas pin on a branch, re-extract with
+the target's own scripts, build, let the pipeline repair what broke, and write the PR body and the
+tracking-issue comment as Markdown. It pushes nothing and posts nothing: publishing is a separate,
+later step that holds the GitHub write token (§3.4).
+
+  detect   the target's current pin, and the newest Aeneas release that changes it (releases are
+           nightly tags `nightly-YYYY.MM.DD-<sha7>`; a new tag on the same commit is not a change).
+           Charon comes with Aeneas: each release bundles the Charon commit in its `charon-pin`, so
+           a Charon change reaches a target only through an Aeneas release.
+  bump     a branch `shfv/aeneas-<tag>` in a worktree of the clone (the clone's own checkout and
+           branches are not touched): the pin, the target's release checks (libsignal-verify's
+           rust/aeneas-config.yml) and lean-toolchain, then `lake update aeneas`, the target's
+           install and extract commands, one commit, `lake exe cache get` and `lake build`.
+  repair   `shfv repair --base <old> --head <bump commit>` (the live path, §3.6): the gate holds the
+           bot to the bump as committed; what the new extraction changed in statements goes to the
+           audit and escalates, never to an edit. Accepted repairs become a second commit.
+  render   pr-body.md for the target, and one tracking-issue comment for every target of a run.
+
+The target config's [bump] section says where the pin is and which commands install and extract
+(one config per target, §3.5). Every step's command, exit status, time and log tail go to bump.json.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .brief import code, human_items, names_list, plural, where
+
+ROOT = Path(__file__).resolve().parents[1]
+AENEAS = "AeneasVerif/aeneas"
+CHARON = "AeneasVerif/charon"
+# Release assets per platform, as the targets' install scripts name them (SPQR's aeneas-install.ts).
+ASSETS = {"darwin-arm64": "aeneas-macos-aarch64.tar.gz", "linux-x64": "aeneas-linux-x86_64.tar.gz",
+          "linux-arm64": "aeneas-linux-aarch64.tar.gz"}
+TAG_RE = re.compile(r"^nightly-(\d{4})\.(\d{2})\.(\d{2})-([0-9a-f]{7,40})$")
+# Local commits on the bump branch, under the agent's identity (shfv/agents/claude_code.py). A
+# published branch is pushed by the GitHub App, whose bot user then authors the PR.
+IDENTITY = ["-c", "user.name=self-healing-fv bot", "-c", "user.email=bot@localhost"]
+TOKEN_VARS = ("GITHUB_TOKEN", "GH_TOKEN")
+KEY_VAR = "ANTHROPIC_API_KEY"  # the claude-code adapter's (shfv/agents/claude_code.py)
+# A missing system tool, not an Aeneas change (first seen: SPQR's build.rs needs protoc, 2026-12-04).
+# Matched in the failed step's log tail; it makes the outcome setup-failed, so it is never reported
+# to Aeneas as a regression. The real test is the extraction at the old pin passing on the same machine.
+ENV_ERROR = re.compile(r"Could not find `[^`]+`|command not found: \S+|\S+: command not found|"
+                       r"Missing dependencies: .*")
+LOG_TAIL = 40
+MAX_FILE_BYTES = 10 * 2**20  # SPQR's largest generated files (Funs.lean, translation.json) are under 1 MB
+LEFT_LABEL = {"statement-must-change": "statement-must-change", "extraction-setup": "extraction-setup",
+              "blocked-on": "blocked-on", "added-by-pr": "added-by-pr", "example-fails": "example-fails"}
+
+
+# ---------------------------------------------------------------- pins (pure)
+
+def tag_commit(tag: str) -> str | None:
+    """The short Aeneas commit a nightly tag names, or None for another kind of tag."""
+    m = TAG_RE.match(tag.strip())
+    return m.group(4) if m else None
+
+
+def read_pin(kind: str, text: str) -> str:
+    """The Aeneas release tag. `kind` is the pin file's name: a lakefile.toml's aeneas [[require]]
+    `rev`, else a file that holds only the tag (dalek's AENEAS_VERSION.txt)."""
+    if kind.endswith("lakefile.toml"):
+        reqs = [r for r in tomllib.loads(text).get("require", []) if r.get("name") == "aeneas"]
+        if len(reqs) != 1 or not reqs[0].get("rev"):
+            raise ValueError(f"{kind}: expected one aeneas [[require]] with a rev, found {len(reqs)}")
+        return reqs[0]["rev"]
+    tag = text.strip()
+    if not tag or "\n" in tag:
+        raise ValueError(f"{kind}: expected a file with only the release tag")
+    return tag
+
+
+def write_pin(kind: str, text: str, tag: str) -> str:
+    """`text` with the Aeneas pin set to `tag`, every other byte unchanged."""
+    if not kind.endswith("lakefile.toml"):
+        return tag + "\n"
+    blocks = re.split(r"(?m)^(?=\[)", text)
+    hits = [i for i, b in enumerate(blocks) if b.startswith("[[require]]")
+            and re.search(r'(?m)^\s*name\s*=\s*"aeneas"\s*$', b)]
+    if len(hits) != 1:
+        raise ValueError(f"{kind}: expected one aeneas [[require]] block, found {len(hits)}")
+    b, n = re.subn(r'(?m)^(\s*rev\s*=\s*")[^"]*(")', rf"\g<1>{tag}\g<2>", blocks[hits[0]])
+    if n != 1:
+        raise ValueError(f"{kind}: the aeneas [[require]] block has {n} rev lines, expected 1")
+    blocks[hits[0]] = b
+    out = "".join(blocks)
+    if read_pin(kind, out) != tag:
+        raise ValueError(f"{kind}: the written pin does not read back as {tag}")
+    return out
+
+
+def set_yaml_scalars(text: str, values: dict[str, str]) -> str:
+    """Set quoted scalars in a block-style YAML file by dotted key path (`aeneas.release.lean`),
+    keeping comments and layout. Every path must exist exactly once; a list or flow value is out of
+    scope (the release checks of libsignal-verify's rust/aeneas-config.yml are plain scalars)."""
+    stack: list[tuple[int, str]] = []
+    seen: dict[str, int] = {}
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        m = re.match(r"^(\s*)([A-Za-z0-9_-]+):(\s*)(.*?)(\s*(#.*)?)(\r?\n)?$", line)
+        if not m or line.lstrip().startswith("#"):
+            continue
+        indent = len(m.group(1))
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        path = ".".join([k for _, k in stack] + [m.group(2)])
+        if m.group(4) == "":
+            stack.append((indent, m.group(2)))
+            continue
+        if path in values:
+            seen[path] = seen.get(path, 0) + 1
+            lines[i] = f'{m.group(1)}{m.group(2)}:{m.group(3) or " "}"{values[path]}"{m.group(5)}{m.group(7) or ""}'
+    missing = [p for p in values if seen.get(p) != 1]
+    if missing:
+        raise ValueError(f"YAML keys not found exactly once: {', '.join(missing)}")
+    return "".join(lines)
+
+
+def release_checks(facts: dict) -> dict[str, str]:
+    """libsignal-verify's rust/aeneas-config.yml fields for a release (its scripts/README.md "Pins":
+    the installer checks them and never rewrites them)."""
+    vals = {"aeneas.commit": facts["commit"], "aeneas.release.commit": facts["commit"],
+            "aeneas.release.charon_commit": facts["charon_commit"], "aeneas.release.lean": facts["lean"],
+            "aeneas.release.rust_channel": facts["rust_channel"]}
+    for platform, asset in ASSETS.items():
+        if facts["sha256"].get(asset):
+            vals[f"aeneas.release.assets.{platform}.sha256"] = facts["sha256"][asset]
+    return vals
+
+
+def pick_release(releases: list[dict], current: str, asset: str | None = None) -> dict | None:
+    """The newest nightly release whose commit differs from the current pin's, with the platform's
+    asset if one is named; None when the pin is already at the newest commit."""
+    cur = tag_commit(current) or ""
+    for r in sorted(releases, key=lambda r: r.get("published_at") or "", reverse=True):
+        c = tag_commit(r["tag_name"])
+        if not c or r.get("draft"):
+            continue
+        if asset and asset not in {a["name"] for a in r.get("assets", [])}:
+            continue
+        same = c.startswith(cur) or cur.startswith(c) if cur else False
+        return None if same else r
+    return None
+
+
+def platform_asset() -> str | None:
+    """This machine's release asset, or None where Aeneas publishes none (then any release counts)."""
+    import platform
+    return ASSETS.get(f"{sys.platform}-{'arm64' if platform.machine() in ('arm64', 'aarch64') else 'x64'}")
+
+
+def charon_pin(text: str) -> str:
+    """The Charon commit in Aeneas' `charon-pin` file (comment lines start with #)."""
+    return "".join(ln for ln in text.splitlines() if not ln.startswith("#")).strip()
+
+
+# ---------------------------------------------------------------- GitHub (reads only)
+
+def content(api, repo: str, path: str, ref: str) -> str:
+    import base64
+    return base64.b64decode(api(f"/repos/{repo}/contents/{path}?ref={ref}")["content"]).decode()
+
+
+def release_facts(api, release: dict) -> dict:
+    """What a release pins: full commit, Charon commit, Lean toolchain, the Rust nightly the bundled
+    charon-driver needs, and each asset's SHA-256 (from GitHub's asset digest)."""
+    short = tag_commit(release["tag_name"])
+    commit = api(f"/repos/{AENEAS}/commits/{short}")["sha"]
+    charon = charon_pin(content(api, AENEAS, "charon-pin", commit))
+    rust = re.search(r'(?m)^channel\s*=\s*"([^"]+)"', content(api, CHARON, "rust-toolchain", charon))
+    return {"tag": release["tag_name"], "commit": commit, "charon_commit": charon,
+            "lean": content(api, AENEAS, "backends/lean/lean-toolchain", commit).strip(),
+            "rust_channel": rust.group(1) if rust else None, "published_at": release.get("published_at"),
+            "sha256": {a["name"]: (a.get("digest") or "").removeprefix("sha256:") or None
+                       for a in release.get("assets", [])},
+            "url": release.get("html_url")}
+
+
+def compare(api, old: str, new: str) -> dict:
+    """The Aeneas commits between two tags: count, link and the first lines of their messages."""
+    c = api(f"/repos/{AENEAS}/compare/{old}...{new}")
+    return {"total": c.get("total_commits"), "url": f"https://github.com/{AENEAS}/compare/{old}...{new}",
+            "subjects": [x["commit"]["message"].splitlines()[0] for x in c.get("commits", [])][-30:]}
+
+
+# ---------------------------------------------------------------- running steps
+
+def sh(args: list[str] | str, cwd: Path, log: Path, env: dict | None = None, timeout: int = 7200) -> dict:
+    """Run one step, appending its output to `log`; its exit status, time and log tail as a dict."""
+    t0 = time.time()
+    with open(log, "a") as fh:
+        fh.write(f"\n$ {args if isinstance(args, str) else ' '.join(args)}  (in {cwd})\n")
+        fh.flush()
+        start = fh.tell()
+        try:
+            p = subprocess.run(args, cwd=cwd, stdout=fh, stderr=subprocess.STDOUT, env=env,
+                               shell=isinstance(args, str), timeout=timeout)
+            rc = p.returncode
+        except subprocess.TimeoutExpired:
+            rc = 124
+        fh.write(f"EXIT={rc}\n")
+    with open(log) as fh:
+        fh.seek(start)
+        tail = fh.read().splitlines()[-LOG_TAIL:]
+    return {"cmd": args if isinstance(args, str) else " ".join(args), "rc": rc,
+            "seconds": round(time.time() - t0), "tail": tail}
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+class Bump:
+    """One target's bump, step by step; `record` is written to <out>/bump.json after every step."""
+
+    def __init__(self, target: str, clone: Path, base: str, work: Path, out: Path, lean_threads: int | None = None):
+        with open(ROOT / "targets" / f"{target}.toml", "rb") as f:
+            self.cfg = tomllib.load(f)
+        if "bump" not in self.cfg:
+            raise SystemExit(f"targets/{target}.toml has no [bump] section")
+        self.target, self.clone, self.work, self.out = target, clone.resolve(), work, out
+        self.lean_root = self.cfg["lean"].get("repo_lean_root", "").strip("/")
+        self.base = git(self.clone, "rev-parse", "--verify", f"{base}^{{commit}}")
+        self.threads = lean_threads or self.cfg["lean"].get("lean_num_threads", 8)
+        out.mkdir(parents=True, exist_ok=True)
+        self.log = out / "bump.log"
+        self.record: dict = {"target": self.target, "github": self.cfg["github"], "base": self.base,
+                             "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "steps": []}
+
+    def save(self) -> None:
+        (self.out / "bump.json").write_text(json.dumps(self.record, indent=1, ensure_ascii=False))
+
+    def step(self, name: str, result: dict) -> bool:
+        result = {"step": name, "ok": result.get("rc", 0) == 0, **result}
+        self.record["steps"].append(result)
+        self.save()
+        print(f"[{'ok' if result['ok'] else 'FAIL'}] {name} ({result.get('seconds', 0)}s)", file=sys.stderr)
+        return result["ok"]
+
+    def pin_file(self) -> str:
+        return self.cfg["bump"].get("aeneas_pin", "lakefile.toml")
+
+    def current(self) -> str:
+        path = "/".join(x for x in (self.lean_root, self.pin_file()) if x)
+        return read_pin(self.pin_file(), git(self.clone, "show", f"{self.base}:{path}") + "\n")
+
+    def detect(self, api, to: str | None = None) -> dict | None:
+        t0 = time.time()
+        cur = self.current()
+        releases = api(f"/repos/{AENEAS}/releases?per_page=30")
+        rel = next((r for r in releases if r["tag_name"] == to), None) if to else \
+            pick_release(releases, cur, platform_asset())
+        if to and not rel:
+            raise SystemExit(f"{to}: not among the newest Aeneas releases")
+        self.record["from"] = {"tag": cur}
+        if rel is None:
+            self.step("detect", {"seconds": round(time.time() - t0), "result": f"up to date at {cur}"})
+            self.record["outcome"] = "up-to-date"
+            self.save()
+            return None
+        facts = release_facts(api, rel)
+        self.record["to"] = facts
+        if tag_commit(cur):
+            try:
+                old = api(f"/repos/{AENEAS}/commits/{tag_commit(cur)}")["sha"]
+                self.record["from"].update({
+                    "commit": old, "charon_commit": charon_pin(content(api, AENEAS, "charon-pin", old)),
+                    "lean": content(api, AENEAS, "backends/lean/lean-toolchain", old).strip()})
+            except Exception as e:  # the range is for the report; a missing old tag is not fatal
+                self.record["from"]["error"] = str(e)[:200]
+        self.record["range"] = compare(api, cur, facts["tag"])
+        self.step("detect", {"seconds": round(time.time() - t0), "result": f"{cur} → {facts['tag']}"})
+        return facts
+
+    def env(self) -> dict:
+        return {**os.environ, "LEAN_NUM_THREADS": str(self.threads)}
+
+    def bump(self, facts: dict) -> bool:
+        """Branch, pins, lake update, install, extract, commit, build. False at the first failure."""
+        tag = facts["tag"]
+        branch = f"shfv/aeneas-{tag}"
+        tree = self.work / f"bump-{self.target}-{tag}"
+        self.record.update({"branch": branch, "tree": str(tree)})
+        if tree.exists():  # an earlier bump of the same release: start over from the base
+            sh(["git", "-C", str(self.clone), "worktree", "remove", "--force", str(tree)], self.clone, self.log)
+        r = sh(["git", "-C", str(self.clone), "worktree", "add", "-B", branch, str(tree), self.base],
+               self.clone, self.log)
+        if not self.step("branch", r):
+            return False
+        proj = tree / self.lean_root if self.lean_root else tree
+        t0 = time.time()
+        pin = proj / self.pin_file()
+        pin.write_text(write_pin(self.pin_file(), pin.read_text(), tag))
+        written = [self.pin_file()]
+        if rc := self.cfg["bump"].get("release_config"):
+            p = proj / rc
+            p.write_text(set_yaml_scalars(p.read_text(), release_checks(facts)))
+            written.append(rc)
+        if (proj / "lean-toolchain").read_text().strip() != facts["lean"]:
+            (proj / "lean-toolchain").write_text(facts["lean"] + "\n")
+            written.append("lean-toolchain")
+        self.step("pins", {"seconds": round(time.time() - t0), "files": written})
+        env = self.env()
+        steps = [("lake update", ["lake", "update", "aeneas"])]
+        steps += [("install", c) for c in self.cfg["bump"].get("install", [])]
+        steps += [("extract", c) for c in self.cfg["bump"].get("extract", [])]
+        for name, cmd in steps:
+            if not self.step(name, sh(cmd, proj, self.log, env)):
+                tail = "\n".join(self.record["steps"][-1]["tail"])
+                env_error = ENV_ERROR.search(tail)
+                self.record["outcome"] = "extraction-failed" if name == "extract" and not env_error else "setup-failed"
+                if env_error:
+                    self.record["setup_error"] = env_error.group(0)
+                self.save()
+                return False
+        # -z: one path per entry, unquoted, and no strip() eating the first entry's status column.
+        changed = [e[3:] for e in subprocess.run(["git", "-C", str(tree), "status", "--porcelain", "-z"],
+                                                  capture_output=True, text=True, check=True).stdout.split("\0") if e]
+        root = f"{self.lean_root}/" if self.lean_root else ""
+        self.record["extraction"] = {"files_changed": changed, "extracted_changed": [
+            p for p in changed if p.removeprefix(root) in self.cfg["protected"]["extracted"]]}
+        msg = (f"Bump Aeneas to {tag}\n\n{self.record['from']['tag']} → {tag} "
+               f"(Aeneas {facts['commit'][:7]}, Charon {facts['charon_commit'][:7]}, {facts['lean']}).\n"
+               "Pins, lake-manifest.json and the re-extracted Lean code, made by self-healing-fv (shfv bump).")
+        r = sh(["git", "-C", str(tree), "add", "-A"], tree, self.log)
+        # The target's .gitignore keeps its tool downloads and build output out (.aeneas/, target/, .lake/);
+        # if it does not, refuse rather than commit a binary or a bundle into the PR.
+        big = [p for p in git(tree, "diff", "--cached", "--name-only").splitlines()
+               if (tree / p).is_file() and (tree / p).stat().st_size > MAX_FILE_BYTES]
+        if big:
+            self.step("commit", {"rc": 1, "seconds": 0, "tail": [f"refusing to commit large files: {', '.join(big[:5])}"]})
+            self.record["outcome"] = "setup-failed"
+            self.save()
+            return False
+        r2 = sh(["git", *IDENTITY, "-C", str(tree), "commit", "-q", "-m", msg], tree, self.log)
+        if not self.step("commit", {**r2, "rc": r["rc"] or r2["rc"]}):
+            return False
+        self.record["bump_commit"] = git(tree, "rev-parse", "HEAD")
+        self.step("cache", sh(["lake", "exe", "cache", "get"], proj, self.log, env))  # best effort
+        targets = self.cfg["lean"].get("build_targets", [])
+        r = sh(["lake", "build", *targets], proj, self.log, env)
+        self.record["build"] = {"ok": r["rc"] == 0, "seconds": r["seconds"]}
+        self.step("build", {**r, "build_rc": r["rc"], "rc": 0})  # a failed build is what the repair step is for
+        self.record["outcome"] = "built" if r["rc"] == 0 else "broken"
+        self.save()
+        return True
+
+    def repair(self, work: Path, runs: Path, per_run_usd: float | None, extra: list[str],
+               api_key: str | None = None) -> dict | None:
+        """`shfv repair` on base → bump commit, with a copy of the target config at this run's thread count.
+        With `api_key`, the repair runs with `--auth api-key` and is the only step that sees the key."""
+        cfg_text = (ROOT / "targets" / f"{self.target}.toml").read_text()
+        cfg_text = re.sub(r"(?m)^lean_num_threads\s*=.*$", f"lean_num_threads = {self.threads}", cfg_text)
+        cfg_copy = self.out / f"{self.target}.toml"
+        cfg_copy.write_text(cfg_text)
+        tag = self.record["to"]["tag"]
+        args = [sys.executable, "-m", "shfv.cli", "repair", "--target", self.target, "--config", str(cfg_copy),
+                "--repo", str(self.clone), "--base", self.base, "--head", self.record["bump_commit"],
+                "--title", f"Bump Aeneas to {tag}", "--work", str(work), "--runs", str(runs), *extra]
+        if per_run_usd is not None:
+            args += ["--per-run-usd", str(per_run_usd)]
+        env = self.env()
+        if api_key:
+            args += ["--auth", "api-key"]
+            env[KEY_VAR] = api_key
+        r = sh(args, ROOT, self.log, env, timeout=6 * 3600)
+        case = f"{self.target}-live-{self.record['bump_commit'][:8]}"
+        report = runs / case / "latest" / "report.json"
+        r["report"] = str(report) if report.exists() else None
+        self.step("repair", r)
+        if not report.exists():
+            return None
+        rep = json.loads(report.read_text())
+        self.record["repair"] = {"report": str(report), "verdict": rep.get("verdict"),
+                                 "cost_usd": (rep.get("totals") or {}).get("cost_usd"),
+                                 "wall_seconds": (rep.get("totals") or {}).get("wall_seconds")}
+        if rep.get("delivery_diff") and rep.get("verdict") in ("accepted", "partially-accepted"):
+            patch = self.out / "repair.patch"
+            patch.write_text(rep["delivery_diff"])
+            tree = Path(self.record["tree"])
+            where_ = ["--directory", self.lean_root] if self.lean_root else []
+            a = sh(["git", "-C", str(tree), "apply", *where_, str(patch)], tree, self.log)
+            if self.step("apply repairs", a):
+                fixed = [e["theorem"] for e in rep.get("repairs", []) if e.get("outcome") == "repaired"]
+                sh(["git", "-C", str(tree), "add", "-A"], tree, self.log)
+                c = sh(["git", *IDENTITY, "-C", str(tree), "commit", "-q", "-m",
+                        f"Repair {plural(len(fixed), 'proof')} broken by the Aeneas bump\n\n"
+                        "Accepted by the self-healing-fv gate: no statement changed, no new axiom or sorry, "
+                        "clean rebuild, kernel re-check."], tree, self.log)
+                if self.step("commit repairs", c):
+                    self.record["repair_commit"] = git(tree, "rev-parse", "HEAD")
+        self.save()
+        return rep
+
+
+# ---------------------------------------------------------------- classification and rendering (pure)
+
+def classify(rec: dict, rep: dict | None) -> str:
+    """A rule-based first guess at what kind of Aeneas change broke the target (advisory: no gate,
+    no model, and a human reads the range). Extraction that no longer runs, or extracted code that no
+    longer type-checks, is first suspected as a regression; generated definitions that change under
+    the statements are a change in what Aeneas emits; broken proofs alone are a library change."""
+    if rec.get("outcome") == "up-to-date":
+        return "up to date"
+    if rec.get("outcome") == "extraction-failed":
+        return "likely regression: extraction failed"
+    if rec.get("outcome") == "setup-failed":
+        why = f": {code(rec['setup_error'], 60)}" if rec.get("setup_error") else ""
+        return f"setup failed, not about Aeneas{why}"
+    if rec.get("outcome") == "built" or (rep or {}).get("verdict") == "no-break":
+        return "no break"
+    esc = [e.get("outcome") for e in (rep or {}).get("escalations", [])]
+    if "extraction-setup" in esc:
+        return "likely regression: extracted code does not build"
+    stmts = [e for e in (rep or {}).get("escalations", []) if e.get("outcome") == "statement-must-change"]
+    if stmts:
+        # The pipeline records which changed extracted definitions each broken statement uses (S2).
+        if any(e.get("extraction_change") for e in stmts):
+            return "extraction output changed: statements need a human"
+        return "toolchain change (Lean, Mathlib or the Aeneas library): statements need a human"
+    if rep is None:
+        return "not repaired yet"
+    return "intended change: proofs only"
+
+
+def left_items(rep: dict | None) -> list[dict]:
+    """Everything the bump PR leaves for a human: escalations and unrepaired proofs, each with a label."""
+    if not rep:
+        return []
+    out = [{**i, "label": LEFT_LABEL.get(i["outcome"], i["outcome"])} for i in human_items(rep)]
+    for e in rep.get("repairs", []):
+        if e.get("outcome") == "repaired":
+            continue
+        lab = e.get("outcome") or "proof-hard"
+        lab = lab if lab in ("blocked-on", "gate-rejected", "gate-unavailable", "infrastructure-failure") else "proof-hard"
+        out.append({"name": e["theorem"], "file": e.get("file"), "line": e.get("line"), "label": lab,
+                    # Repair entries carry the pipeline's reason, not Lean's message (that is in the report).
+                    "lean": e.get("reason") or "",
+                    "blocked_by": e.get("blocked_by") or []})
+    return out
+
+
+def short_tag(tag: str | None) -> str:
+    return (tag_commit(tag or "") or (tag or "?"))[:7]
+
+
+def cell(rec: dict, rep: dict | None) -> dict:
+    """One repo's row of the tracking table, as plain values (the table is built from these)."""
+    to, frm = rec.get("to") or {}, rec.get("from") or {}
+    steps = {s["step"]: s for s in rec.get("steps", [])}
+    ext = steps.get("extract")
+    if rec.get("outcome") == "up-to-date":
+        extraction = "–"
+    elif ext is None:
+        extraction = "not run" if rec.get("outcome") == "setup-failed" else "–"
+    elif not ext["ok"]:
+        extraction = "❌ failed"
+    else:
+        n = len((rec.get("extraction") or {}).get("extracted_changed", []))
+        extraction = f"✅ ok ({plural(n, 'generated file')} changed)"
+    broken = (rep or {}).get("broken") or {}
+    n_proofs, n_stmts = len(broken.get("proofs", [])), len(broken.get("statements", []))
+    fixed = [e for e in (rep or {}).get("repairs", []) if e.get("outcome") == "repaired"]
+    left = left_items(rep)
+    labels: dict[str, int] = {}
+    for i in left:
+        labels[i["label"]] = labels.get(i["label"], 0) + 1
+    return {"repo": rec.get("github"), "from": frm.get("tag"), "to": to.get("tag"),
+            "commits": (rec.get("range") or {}).get("total"), "range_url": (rec.get("range") or {}).get("url"),
+            "lean": (frm.get("lean"), to.get("lean")), "extraction": extraction,
+            "broken": n_proofs + n_stmts if rep else (0 if rec.get("outcome") == "built" else None),
+            "broken_detail": (f"{plural(n_proofs, 'proof')}, {plural(n_stmts, 'statement')}" if rep else ""),
+            "repaired": len(fixed), "left": labels, "class": classify(rec, rep),
+            "cost": ((rep or {}).get("totals") or {}).get("cost_usd")}
+
+
+def scrub(line: str, rec: dict) -> str:
+    """A log line without the machine's paths: the bump tree becomes `.`, the home directory `~`."""
+    if rec.get("tree"):
+        line = line.replace(rec["tree"], ".")
+    return line.replace(str(Path.home()), "~")
+
+
+def links(rec: dict, urls: dict | None) -> str:
+    urls = urls or {}
+    bits = [f"[{k}]({urls[k]})" for k in ("PR", "branch", "run") if urls.get(k)]
+    if not bits and rec.get("branch"):
+        bits = [f"`{rec['branch']}` (local)"]
+    return " · ".join(bits) or "–"
+
+
+def issue_comment(runs: list[tuple[dict, dict | None, dict | None]], when: str, run_url: str | None = None) -> str:
+    """One comment on the tracking issue for one scheduled run: a stable table, one row per target
+    (the same columns every run, so the issue reads as a history), then what is left per target.
+    `runs`: (bump record, report or None, {"PR"/"branch"/"run": url}) per target."""
+    rows = [cell(rec, rep) for rec, rep, _ in runs]
+    tos = sorted({r["to"] for r in rows if r["to"]})
+    head = f"### Aeneas update run, {when}" + (f": to `{tos[0]}`" if len(tos) == 1 else "")
+    out = [f"<!-- shfv-aeneas-update run={when} -->", head, "",
+           "| Repo | Aeneas | Lean | Extraction | Broken | Repaired | Left for a human | Looks like | Links |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    for (rec, rep, urls), r in zip(runs, rows):
+        name = (r["repo"] or "?").split("/")[-1]
+        if r["to"]:
+            rng = f"[`{short_tag(r['from'])}…{short_tag(r['to'])}`]({r['range_url']})" if r["range_url"] else \
+                f"`{short_tag(r['from'])}…{short_tag(r['to'])}`"
+            rng += f" ({plural(r['commits'], 'commit')})" if r["commits"] is not None else ""
+        else:
+            rng = f"`{short_tag(r['from'])}` (up to date)"
+        a, b = r["lean"]
+        lean = "–" if not b else (f"`{b.split(':')[-1]}`" if a in (None, b) else f"`{a.split(':')[-1]}` → `{b.split(':')[-1]}`")
+        broken = "–" if r["broken"] is None else (f"{r['broken']} ({r['broken_detail']})" if r["broken"] else "0")
+        left = ", ".join(f"{n} `{k}`" for k, n in sorted(r["left"].items())) or ("0" if r["broken"] is not None else "–")
+        out.append(f"| {name} | {rng} | {lean} | {r['extraction']} | {broken} | {r['repaired']} | {left} | "
+                   f"{r['class']} | {links(rec, urls)} |")
+    for (rec, rep, _), r in zip(runs, rows):
+        left = left_items(rep)
+        ext = next((s for s in rec.get("steps", []) if s["step"] == "extract" and not s["ok"]), None)
+        if not left and not ext:
+            continue
+        name = (r["repo"] or "?").split("/")[-1]
+        body = []
+        if ext:
+            body += [f"Extraction failed (exit {ext['rc']}); the end of its log:", "", "```",
+                     *[scrub(ln, rec).replace("```", "'''") for ln in ext["tail"][-15:]], "```"]
+        if left:
+            body += ["| Declaration | Where | Label | Lean says |", "|---|---|---|---|"]
+            body += [f"| `{i['name']}` | `{where(i)}` | `{i['label']}` | {code(i.get('lean') or '')} |" for i in left[:40]]
+            if len(left) > 40:
+                body.append(f"| … and {len(left) - 40} more, in the PR | | | |")
+        out += ["", f"<details><summary>{name}: what is left</summary>", "", *body, "", "</details>"]
+    out += ["", "<sub>self-healing-fv, scheduled Aeneas update. One comment per run. Repairs are accepted only by the "
+                "model-free gate (no statement changed, no new axiom or `sorry`, clean rebuild, kernel re-check); "
+                "\"Looks like\" is a rule-based first guess, not a verdict."
+            + (f" [The run]({run_url})." if run_url else "") + "</sub>"]
+    return "\n".join(out)
+
+
+def pr_body(rec: dict, rep: dict | None) -> str:
+    """The bump PR's description: what moved, what each step did, what the gate accepted, and exactly
+    what is left, with a label and the upstream cause for each."""
+    to, frm = rec.get("to") or {}, rec.get("from") or {}
+    rng = rec.get("range") or {}
+    out = [f"Automated Aeneas update by self-healing-fv: `{frm.get('tag')}` → `{to.get('tag')}`.", "",
+           "| | Before | After |", "|---|---|---|",
+           f"| Aeneas | `{frm.get('tag')}` | [`{to.get('tag')}`]({to.get('url')}) |",
+           f"| Charon (from Aeneas' `charon-pin`) | `{(frm.get('charon_commit') or '?')[:7]}` | `{(to.get('charon_commit') or '?')[:7]}` |"]
+    pins = ((rep or {}).get("inputs") or {}).get("pin_changes") or {}
+    for k, label in (("lean", "Lean"), ("mathlib", "Mathlib")):
+        if k in pins:
+            a, b = pins[k]
+            fmt = (lambda x: (x or "none").split(":")[-1]) if k == "lean" else (lambda x: (x or "none")[:7])
+            out.append(f"| {label} | `{fmt(a)}` | `{fmt(b)}` |")
+    if rng.get("url"):
+        out += ["", f"Aeneas changes: [{plural(rng.get('total') or 0, 'commit')}]({rng['url']})."]
+    out += ["", "| Step | Result | Time |", "|---|---|---|"]
+    for s in rec.get("steps", []):
+        res = "ok" if s["ok"] else f"failed (exit {s.get('rc')})"
+        if s["step"] == "build":
+            res = "ok" if (rec.get("build") or {}).get("ok") else "proofs broken"
+        what = f" `{s['cmd']}`" if s["step"] in ("install", "extract") and s.get("cmd") else ""
+        out.append(f"| {s['step']}{what} | {res} | {s.get('seconds', 0)} s |")
+    c = cell(rec, rep)
+    out += ["", f"**Looks like:** {c['class']} (rule-based first guess)."]
+    if rep:
+        fixed = [e["theorem"] for e in rep.get("repairs", []) if e.get("outcome") == "repaired"]
+        if fixed:
+            out += ["", f"**Repaired by the bot ({len(fixed)}), accepted by the gate:** {names_list(fixed, 12)}. "
+                        "They are the second commit; the gate checked that no statement changed, no axiom or "
+                        "`sorry` was added, the project rebuilt clean and the kernel re-checked the proofs."]
+        left = left_items(rep)
+        if left:
+            cause = f"Aeneas `{short_tag(frm.get('tag'))}…{short_tag(to.get('tag'))}`"
+            if "lean" in pins:
+                cause += " with Lean " + "→".join((x or "none").split(":")[-1] for x in pins["lean"])
+            out += ["", f"**Left for a human ({len(left)}).** CI stays red until these are fixed. Upstream cause for "
+                        f"each: {cause}.", "",
+                    "| Declaration | Where | Label | Lean says |", "|---|---|---|---|"]
+            out += [f"| `{i['name']}` | `{where(i)}` | `{i['label']}` | {code(i.get('lean') or '')} |" for i in left[:60]]
+            labels = sorted({i["label"] for i in left})
+            out += ["", "Labels for this PR: " + ", ".join(f"`{x}`" for x in ["aeneas-update", *labels])]
+            if "statement-must-change" in labels:
+                out += ["", "`statement-must-change`: a statement or definition no longer type-checks, because "
+                            + ("Aeneas now emits the generated code it uses differently. " if c["class"].startswith(
+                                "extraction output") else "a library it uses changed (no changed generated code "
+                               "is involved). ")
+                            + "The bot never edits a statement or a definition: a human decides whether the new "
+                            "one says the same thing."]
+        t = rep.get("totals") or {}
+        if t.get("cost_usd") is not None:
+            out += ["", f"Model cost: ${t['cost_usd']:.2f} (API-equivalent)."]
+    elif rec.get("outcome") == "built":
+        out += ["", "Nothing broke: the project builds with the new Aeneas as extracted."]
+    out += ["", "<sub>Made by self-healing-fv (shfv bump). The bot never changes a theorem statement, a "
+                "trusted model or the build config by hand; the pins and the extracted code come from the "
+                "repo's own install and extract scripts.</sub>"]
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- CLI
+
+def main(target: str, clone: Path, base: str, to: str | None, work: Path, out: Path, check: bool,
+         no_repair: bool, per_run_usd: float | None, lean_threads: int | None, repair_args: list[str],
+         auth: str = "login") -> int:
+    from .live import github_api
+    # The token is for reading releases only. It leaves the environment before anything runs the
+    # target's code or the agent (§3.1: no job holds a write token next to untrusted code).
+    token = None
+    for k in TOKEN_VARS:
+        token = os.environ.pop(k, None) or token
+    api = github_api(token)
+    # Likewise the model key: the target's install and extract scripts never see it (§9.3).
+    api_key = os.environ.pop(KEY_VAR, None)
+    if auth == "api-key" and not api_key and not check:
+        raise SystemExit(f"--auth api-key needs {KEY_VAR} in the environment")
+    b = Bump(target, clone.expanduser(), base, work.expanduser(), out.expanduser(), lean_threads)
+    facts = b.detect(api, to)
+    if facts is None or check:
+        print(json.dumps({k: b.record.get(k) for k in ("from", "to", "range")}, indent=1))
+        return 0
+    rep = None
+    if b.bump(facts) and b.record.get("outcome") == "broken" and not no_repair:
+        rep = b.repair(work.expanduser(), out.expanduser() / "runs", per_run_usd, repair_args,
+                       api_key if auth == "api-key" else None)
+    (b.out / "pr-body.md").write_text(pr_body(b.record, rep) + "\n")
+    when = b.record["started_at"][:16].replace("T", " ") + " UTC"
+    (b.out / "issue-comment.md").write_text(issue_comment([(b.record, rep, None)], when) + "\n")
+    b.record["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    b.save()
+    print(b.out / "pr-body.md")
+    return 0 if b.record.get("outcome") in ("built", "broken", "up-to-date") else 1
+
+
+def comment_main(records: list[Path], when: str | None, run_url: str | None, pr: bool = False) -> int:
+    """The tracking-issue comment for several targets' bump.json files (one scheduled run); with `pr`,
+    the PR body of each instead. Re-rendering needs no rebuild: the record and the report hold it all."""
+    runs = []
+    for p in records:
+        rec = json.loads(p.read_text())
+        rep_path = (rec.get("repair") or {}).get("report")
+        rep = json.loads(Path(rep_path).read_text()) if rep_path and Path(rep_path).exists() else None
+        runs.append((rec, rep, rec.get("urls")))
+    if pr:
+        print("\n\n".join(pr_body(rec, rep) for rec, rep, _ in runs))
+        return 0
+    print(issue_comment(runs, when or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), run_url))
+    return 0

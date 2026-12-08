@@ -75,6 +75,15 @@ runner = "self-healing-fv"
 # SPQR's own sorry-delta-comment.yml (marocchino header "sorry-delta"), not a comment of its own.
 comment_header = "sorry-delta"
 
+[bump]
+# The scheduled Aeneas update (shfv bump, shfv/bump.py; DESIGN.md §9.7). The release tag is pinned
+# only in lakefile.toml (doc/aeneas.md); the install script downloads that release's bundle and
+# syncs lean-toolchain, the extract script applies translation-patches/, runs Charon and Aeneas and
+# reverts the patches. Commands run in the Lake project root, after the pin and `lake update aeneas`.
+aeneas_pin = "lakefile.toml"
+install = ["npm ci", "npm run aeneas-install"]
+extract = ["npm run aeneas-extract"]
+
 # Same list prices as targets/dalek-lean-verify.toml (source and verification there).
 [prices."claude-opus-5-5"]
 input = 4.0
