@@ -53,6 +53,9 @@ def render(report_json: Path, work: Path, audit_focus: str | None = None) -> Pat
     if rep.get("audit", {}).get("statements_changed"):
         head = "K.json" if rep["audit"].get("head_stubbed") else "H.json"  # live: the stubbed head
         explain_hidden(rep["audit"], case_dir / "snapshots" / "B.json", case_dir / "snapshots" / head)
+        if "statement_tiers" not in rep["audit"]:  # a run from before the tiers: only while its trees are unchanged
+            from . import statement_tiers
+            statement_tiers.classify(rep["audit"], case_dir / "snapshots" / "B.json", case_dir / "snapshots" / head)
     cfg = context.target_config(rep)
     if rep.get("audit", {}).get("removed") and cfg and (case_dir / "broken").is_dir():
         mark_now_extracted(rep["audit"], case_dir / "broken", cfg["protected"]["extracted"])

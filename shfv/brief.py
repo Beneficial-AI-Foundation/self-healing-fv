@@ -14,7 +14,8 @@ import re
 from collections import Counter
 
 from .report import (audit_section, copy_advice, dependency_stop, distinct_short_names, error_where, fence, fmt_s,
-                     gate_table, ineligible_reason, link, short_pin, universe_only, usd, waiting_words)
+                     gate_table, ineligible_reason, link, short_pin, tier_summary, universe_only, usd,
+                     waiting_words)
 
 DETAILS_LIMIT = 12000  # characters per folded block; the full report has the rest
 ROWS = 40  # rows per table
@@ -153,9 +154,12 @@ def audit_line(r: dict) -> list[str]:
     st, df = a.get("statements_changed") or [], a.get("definitions_changed") or []
     if st or df:
         uni = sum(universe_only(x) for x in st)
+        # How closely to read them (statement tiers, §4.7) when known, else how many are universes only.
+        how = (("statements: " if df else "") + tier_summary(a) if tier_summary(a)
+               else f"{uni} only in universe levels" if uni else "")
         parts.append(" and ".join(x for x in (plural(len(st), "statement") if st else "",
                                              plural(len(df), "definition") if df else "") if x)
-                     + " changed" + (f" ({uni} only in universe levels)" if uni else ""))
+                     + " changed" + (f" ({how})" if how else ""))
     if n := len(a.get("removed") or []):
         parts.append(plural(n, "declaration", "declarations") + " removed or renamed")
     if n := len(a.get("axioms_added") or []):

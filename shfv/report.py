@@ -310,6 +310,127 @@ def universe_only(x: dict) -> bool:
     return x["before"] == x["after"] and why.startswith("universe levels") and "constants:" not in why
 
 
+# How closely to read each statement change (shfv/statement_tiers.py, DESIGN.md §4.7): a heading,
+# and one sentence on what the group means and why that much attention is enough.
+TIER_TEXT = {
+    "read": ("Read each one",
+             "Each prints differently, differs in more than which Lean or Mathlib instance supplies an operation "
+             "such as `+` or `≤`, or had its statement's text edited (or could not be checked), so it may promise "
+             "something different now. A weakened spec looks like this, so each one needs a reader."),
+    "skim": ("Skim",
+             "Each prints exactly as before and differs only in which Lean or Mathlib instance supplies an operation "
+             "such as `+` or `≤`, but the change also did something in the project (named on each line) that could "
+             "have changed which instance Lean picks. Skim each to confirm it still means what it did."),
+    "spot-check": ("Spot-check a few",
+                   "Each prints exactly as before and differs only in which Lean or Mathlib instance supplies an "
+                   "operation such as `+` or `≤`, after an upgrade of Lean or a dependency, and nothing in the project "
+                   "changed that could affect that choice. This is almost always the upgrade building the same "
+                   "operation another way, so checking a few is enough."),
+}
+TIER_SHOWN = 3  # statements printed in full in the spot-check group; the rest are named
+
+
+def tier_counts(a: dict) -> dict[str, int] | None:
+    """{tier: count} when the audit's statement changes were sorted into tiers, else None."""
+    t = a.get("statement_tiers")
+    if not isinstance(t, dict) or t.get("error") is not None:
+        return None
+    return {k: t.get(k, 0) for k in TIER_TEXT}
+
+
+def tier_summary(a: dict) -> str:
+    """`7 to read, 2 to skim, 212 to spot-check`, empty without tiers."""
+    c = tier_counts(a)
+    if not c:
+        return ""
+    return ", ".join(f"{n} to {k}" for k, n in c.items() if n)
+
+
+def _swap(ic: dict) -> str:
+    gone, new = ic.get("removed") or [], ic.get("added") or []
+    return (", ".join(f"`{n}`" for n in gone[:3]) + (" …" if len(gone) > 3 else "") or "nothing") + " → " + \
+        (", ".join(f"`{n}`" for n in new[:3]) + (" …" if len(new) > 3 else "") or "nothing")
+
+
+def _pair(x: dict, why: bool = False) -> list[str]:
+    out = [f"**`{x['decl']}`**" + (f": read because {'; '.join(x['tier_reasons'])}"
+                                   if why and x.get("tier_reasons") else ""), ""]
+    if x["before"] == x["after"]:
+        # The printer hides what changed; the fingerprint, which decided, does not.
+        out.append("Prints the same before and after; the fingerprint differs in "
+                   + (x.get("hidden_difference") or "details the printer hides (universe levels, implicit "
+                      "arguments or instances)") + ":")
+        out += ["", fence(x["before"], limit=2500)]
+    else:
+        out.append(fence(f"before:\n{x['before']}\n\nafter:\n{x['after']}", limit=2500))
+    return out + [""]
+
+
+def statements_section(a: dict, focus: str | None = None) -> list[str]:
+    """The audit's statement changes, in three groups by how closely to read them when they were
+    sorted into tiers (each with its sentence), else in one list."""
+    first = lambda x: not (focus and focus.lower() in x["decl"].lower())
+    stmts = sorted(a["statements_changed"], key=lambda x: (first(x), universe_only(x), x["decl"]))
+    if not stmts:
+        return []
+    out = []
+    tiers = tier_counts(a)
+    if tiers is None:
+        n_uni = sum(map(universe_only, stmts))
+        out.append(f"<details><summary>Statements changed ({len(stmts)}"
+                   + (f"; {n_uni} differ only in universe levels, listed last" if n_uni else "") + ")"
+                   + (f", those matching “{focus}” first" if focus else "") + "</summary>")
+        out.append("")
+        if (a.get("statement_tiers") or {}).get("error"):
+            out += [f"_Not sorted by how closely to read them: {a['statement_tiers']['error']}._", ""]
+        for x in stmts[:AUDIT_SHOWN]:
+            out += _pair(x)
+        rest = stmts[AUDIT_SHOWN:]
+        if rest:
+            out += [f"And {len(rest)} more: " + ", ".join(f"`{short_name(x['decl'])}`" for x in rest), ""]
+        return out + ["</details>", ""]
+    group = {k: [x for x in stmts if x.get("tier", "read") == k] for k in TIER_TEXT}
+    for k, (title, why) in TIER_TEXT.items():
+        xs = group[k]
+        if not xs:
+            continue
+        out += [f"**{title} ({len(xs)}).** {why}", ""]
+        out.append(f"<details><summary>{title}: {len(xs)} statement(s)"
+                   + (f", those matching “{focus}” first" if focus else "") + "</summary>")
+        out.append("")
+        if k == "read":
+            for x in xs[:AUDIT_SHOWN]:
+                out += _pair(x, why=True)
+            rest = xs[AUDIT_SHOWN:]
+            if rest:
+                out += [f"And {len(rest)} more: " + ", ".join(f"`{short_name(x['decl'])}`" for x in rest), ""]
+        elif k == "skim":
+            for x in xs[:AUDIT_SHOWN * 4]:
+                out.append(f"- `{x['decl']}`: constants {_swap(x.get('instance_change') or {})}; skim because "
+                           + "; ".join(x.get("tier_reasons") or ["of the change's other edits"]))
+            if len(xs) > AUDIT_SHOWN * 4:
+                out.append(f"- and {len(xs) - AUDIT_SHOWN * 4} more: "
+                           + ", ".join(f"`{short_name(x['decl'])}`" for x in xs[AUDIT_SHOWN * 4:]))
+            out.append("")
+        else:
+            gone, new = {}, {}
+            for x in xs:
+                for n in (x.get("instance_change") or {}).get("removed", []):
+                    gone[n] = gone.get(n, 0) + 1
+                for n in (x.get("instance_change") or {}).get("added", []):
+                    new[n] = new.get(n, 0) + 1
+            top = lambda d: ", ".join(f"`{n}` ({c})" for n, c in sorted(d.items(), key=lambda y: (-y[1], y[0]))[:4])
+            out += [f"Most common constants that left: {top(gone) or 'none'}; that came in: {top(new) or 'none'}.", ""]
+            for x in xs[:TIER_SHOWN]:
+                out += [f"**`{x['decl']}`**: constants {_swap(x.get('instance_change') or {})}", "",
+                        fence(x["before"], limit=2500), ""]
+            rest = xs[TIER_SHOWN:]
+            if rest:
+                out += [f"And {len(rest)} more: " + ", ".join(f"`{short_name(x['decl'])}`" for x in rest), ""]
+        out += ["</details>", ""]
+    return out
+
+
 STANDARD_AXIOMS = {"sorryAx", "propext", "Classical.choice", "Quot.sound"}
 
 
@@ -442,7 +563,9 @@ def audit_section(r: dict, focus: str | None = None) -> list[str]:
                 f"({'; '.join(a.get('coverage_problems', [])[:2])}). No change was found among the rest, but this is "
                 "not a clean result.", ""]
         return out
-    out.append(f"⚠️ **The {'PR' if live else 'change'} itself** changed {s['statements_changed']} theorem statement(s) and "
+    tiers = tier_summary(a)
+    out.append(f"⚠️ **The {'PR' if live else 'change'} itself** changed {s['statements_changed']} theorem statement(s)"
+               + (f" ({tiers}; see below)" if tiers else "") + " and "
                f"{s['definitions_changed']} definition(s), and removed or renamed {s['removed']} declaration(s). "
                "The bot does not judge these" + (", and the gate did not either: it checked only the bot's edits"
                                                   if is_head(r) else "")
@@ -474,33 +597,7 @@ def audit_section(r: dict, focus: str | None = None) -> list[str]:
         trust.append("- **Libraries added:** " + ", ".join(f"`{m}`" for m in a["roots_added"]))
     if trust:
         out += ["Trust changes:", ""] + trust + [""]
-    stmts = sorted(a["statements_changed"], key=lambda x: (not (focus and focus.lower() in x["decl"].lower()),
-                                                           universe_only(x), x["decl"]))
-    if stmts:
-        n_uni = sum(map(universe_only, stmts))
-        out.append(f"<details><summary>Statements changed ({len(stmts)}"
-                   + (f"; {n_uni} differ only in universe levels, listed last" if n_uni else "") + ")"
-                   + (f", those matching “{focus}” first" if focus else "") + "</summary>")
-        out.append("")
-        for x in stmts[:AUDIT_SHOWN]:
-            out.append(f"**`{x['decl']}`**")
-            out.append("")
-            if x["before"] == x["after"]:
-                # The printer hides what changed; the fingerprint, which decided, does not.
-                out.append("Prints the same before and after; the fingerprint differs in "
-                           + (x.get("hidden_difference") or "details the printer hides (universe levels, implicit "
-                              "arguments or instances)") + ":")
-                out.append("")
-                out.append(fence(x["before"], limit=2500))
-            else:
-                out.append(fence(f"before:\n{x['before']}\n\nafter:\n{x['after']}", limit=2500))
-            out.append("")
-        rest = stmts[AUDIT_SHOWN:]
-        if rest:
-            out.append(f"And {len(rest)} more: " + ", ".join(f"`{short_name(x['decl'])}`" for x in rest))
-            out.append("")
-        out.append("</details>")
-        out.append("")
+    out += statements_section(a, focus)
     if a.get("definitions_changed"):
         out.append(f"Definitions changed ({len(a['definitions_changed'])}): "
                    + ", ".join(f"`{short_name(x['decl'])}`" for x in a["definitions_changed"][:40]))

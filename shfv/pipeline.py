@@ -35,7 +35,7 @@ from pathlib import Path
 
 from gates import patch, proc  # the diff format and the bounded-subprocess helper, not gate logic
 
-from . import context, costs, modpaths, provenance, tripwire
+from . import context, costs, modpaths, provenance, statement_tiers, tripwire
 from .human_compare import edit_similarity
 from .report import short_pin
 from .agents.base import AgentAdapter, Attempt, Budget, RepairTask
@@ -1029,6 +1029,8 @@ class Run:
         if stubbed_head:
             discount_stub_sorry(a, written_sorry(self.base, self.orig, self.cfg["protected"]["extracted"]))
         explain_hidden(a, B, H)
+        # Now, while the snapshots' trees are as they read them (before any agent edits): display only.
+        statement_tiers.classify(a, B, H)
         mark_now_extracted(a, self.broken_root, self.cfg["protected"]["extracted"])
         s = a["summary"]
         detail = (f"{s['statements_changed']} statement(s), {s['definitions_changed']} definition(s) changed, "
