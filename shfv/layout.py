@@ -8,13 +8,20 @@ editable, and nothing says so. This puts every tracked `.lean` file of the Lake 
   trusted_models   protected (DESIGN.md §4.2), as the gate matches `[protected]` entries
   extracted        protected
   build_config     protected
+  check_modules    the target's check modules (`[lean] check_modules`, DESIGN.md §4.5): checks of
+                   the audited modules that may fail only while proofs are stubbed
   unclassified     none of the above, but part of an audited library: imported by a root module,
                    under a library srcDir, or in the namespace of an imported module (warned)
   ignored          outside every audited library: scripts, tests, other lean_libs (fine)
 
 Audited files that look like trusted models or extracted code (`*External.lean`, a top-level
-`axiom`, `Funs.lean`/`Types.lean`) are warned about too. Heuristics only: read-only and model-free,
-it never changes what the gate accepts. Modules are found where Lean finds them, through the same
+`axiom`, `Funs.lean`/`Types.lean`) are warned about too, and so is a file under `source_roots` that
+no root module imports but that inspects axioms (`#print axioms`, `collectAxioms`, `sorryAx`): if
+Lake builds it, it is likely a check module the config does not list (upstream curve25519-dalek's
+`ForHumans/AxiomCheck.lean`), since a stub adds `sorryAx`. A check of statements alone passes with
+stubs and needs no listing (dalek's `ForHumans/Coverage.lean`, `Definitions.lean`). A listed check
+module with no file, or one a root module imports, is a problem: the gate refuses it. Heuristics
+only: read-only and model-free, it never changes what the gate accepts. Modules are found where Lean finds them, through the same
 `lake env` lookup and `[lean] src_dirs` override as the gate (shfv/modpaths.py, gates/snapshot.py).
 """
 from __future__ import annotations
@@ -26,11 +33,12 @@ from pathlib import Path
 
 from . import modpaths
 
-CLASSES = ["audited", "trusted_models", "extracted", "build_config", "unclassified", "ignored"]
+CLASSES = ["audited", "trusted_models", "extracted", "build_config", "check_modules", "unclassified", "ignored"]
 # As gates/snapshot.py (IMPORT_RE, protected): the pipeline does not import gate logic.
 IMPORT_RE = re.compile(r"^(?:public\s+|private\s+)?(?:meta\s+)?import\s+(\S+)", re.M)
 AXIOM_RE = re.compile(r"^(?:@\[[^\]]*\]\s*)?(?:private\s+|protected\s+)?axiom\s", re.M)
 COMMENT_RE = re.compile(r"/-.*?-/|--[^\n]*", re.S)
+AXIOM_CHECK_RE = re.compile(r"#print\s+axioms\b|\bcollectAxioms\b|\bsorryAx\b")
 
 
 def protected(cfg: dict, path: str) -> str | None:
@@ -82,6 +90,20 @@ def classify(cfg: dict, files: list[str], dirs: list[str], read) -> dict:
     roots = {mods[m] for m in cfg["lean"]["root_modules"] if m in mods}
     tops = {m.split(".")[0] for m in mods}
     lib_dirs = [d for d in set(dirs) | set(cfg["lean"].get("src_dirs", {}).values()) if d]
+    override = {k: v.strip("/") for k, v in cfg["lean"].get("src_dirs", {}).items()}
+    checks: dict[str, str] = {}
+    for m in cfg["lean"].get("check_modules", []):
+        rel = m.replace(".", "/") + ".lean"
+        top = m.split(".")[0]
+        f = next((x for d in ([override[top]] if top in override else dirs) if (x := f"{d}/{rel}" if d else rel) in files),
+                 None)
+        if f is None:
+            problems.append(f"check module {m} has no tracked source file: the gate will refuse this tree")
+        elif m in mods:
+            problems.append(f"check module {m} is imported by a root module: the gate will refuse this tree "
+                            "(a check module must stand outside what it checks)")
+        else:
+            checks[f] = m
     by_class: dict[str, list[str]] = {c: [] for c in CLASSES}
     warnings: list[tuple[str, str]] = []
     for f in sorted(files):
@@ -89,10 +111,16 @@ def classify(cfg: dict, files: list[str], dirs: list[str], read) -> dict:
         top = f.removeprefix(under + "/" if under else "").split("/")[0].removesuffix(".lean")
         if cls := protected(cfg, f):
             by_class[cls].append(f)
+        elif f in checks:
+            by_class["check_modules"].append(f)
         elif any(f.startswith(r) for r in cfg["lean"]["source_roots"]) or f in roots:
             by_class["audited"].append(f)
             name = Path(f).stem
-            if name.endswith("External"):
+            if f not in imported and AXIOM_CHECK_RE.search(COMMENT_RE.sub("", read(f))):
+                warnings.append((f, "imported by no root module and inspects axioms: if Lake builds it and it "
+                                    "fails on a `sorry`, list it in [lean] check_modules (else every stubbed "
+                                    "state fails it, and the gate cannot decide)"))
+            elif name.endswith("External"):
                 warnings.append((f, "audited and editable, but named like a trusted model: add it to "
                                     "[protected] trusted_models if it is one"))
             elif AXIOM_RE.search(COMMENT_RE.sub("", read(f))):
