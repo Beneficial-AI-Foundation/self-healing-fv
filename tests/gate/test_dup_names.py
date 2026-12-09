@@ -281,6 +281,21 @@ def test_a_record_the_own_environment_does_not_give_again_is_an_error(monkeypatc
     assert set(records) == {"dup//A", "dup//B", "instKeep", "other"}
 
 
+def test_a_copy_its_own_environment_attributes_elsewhere_is_an_error(monkeypatch, tmp_path):
+    """A module's own run must attribute each record to that module. A record of the other copy would
+    give the module's key the wrong proof, so it is an error, not a record (mutation check, 2026-12-09)."""
+    from gates import snapshot
+
+    def answer(mods, extra):
+        if "--duplicates" in extra:
+            return 0, [{"duplicate": "dup", "modules": ["A", "B"]}, rec("dup", "A"), rec("dup", "A")], ""
+        return 0, [rec("dup", "A")], ""  # B's own run describes A's copy
+    fake_stmtcanon(monkeypatch, answer)
+    records, info = snapshot.stmtcanon(tmp_path, {"lean": {}}, ["A", "B"], {"A": [], "B": []})
+    assert "attributes dup to A" in records["dup//B"].get("error", ""), records
+    assert "error" not in records["dup//A"] and info["errors"] == 1, records
+
+
 def test_copies_in_two_halves_of_a_split_are_found(monkeypatch, tmp_path):
     """The gap in the first design: modules that cannot load together are split in halves, and no
     environment loads both copies, so neither StmtCanon run reports a duplicate. The name recorded by
