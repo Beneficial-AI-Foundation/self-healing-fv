@@ -120,8 +120,17 @@ def test_releases_without_this_platform_or_of_another_kind_are_skipped():
 def test_every_shipped_bump_section_names_a_readable_pin():
     for f in sorted((ROOT / "targets").glob("*.toml")):
         cfg = tomllib.loads(f.read_text())
-        if "bump" in cfg:
-            assert cfg["bump"]["aeneas_pin"] and cfg["bump"].get("extract"), f.name
+        if "bump" not in cfg:
+            continue
+        if cfg["bump"].get("library"):  # bumped first for another target: no pin, no extraction
+            assert not cfg["bump"].get("aeneas_pin") and not cfg["bump"].get("dependencies"), f.name
+            continue
+        assert cfg["bump"]["aeneas_pin"] and cfg["bump"].get("extract"), f.name
+        for d in cfg["bump"].get("dependencies", []):
+            assert bool(d.get("target")) != bool(d.get("lean_tag")), (f.name, d)
+            if d.get("target"):
+                lib = tomllib.loads((ROOT / "targets" / f"{d['target']}.toml").read_text())
+                assert lib["bump"]["library"], (f.name, d)
 
 
 def record(outcome="broken", extract_ok=True):
@@ -288,3 +297,132 @@ def test_an_old_manifest_after_a_failed_resolution_is_not_trusted(tmp_path):
     write_project(proj, old, OLD_LEAN)
     b = bare_bump(tmp_path)
     assert b.dependencies(proj, {**FACTS, "lean": LEAN_NEW}, updated=False) is True and "dependencies" not in b.record
+
+
+# Dependencies moved first ([[bump.dependencies]]): the layouts of the shipped targets.
+DALEK_LAKEFILE = '''import Lake
+open Lake DSL
+
+-- Elliptic curves and their models over a field, independent of any curve.
+require EllipticCurve from git "https://github.com/Beneficial-AI-Foundation/elliptic-curve.git"
+  @ "4015c7cfab714640e77500bdbde6e64face3fbaa"
+
+def aeneasRev : String := (include_str "AENEAS_VERSION.txt").trimAscii.toString
+require aeneas from git "https://github.com/AeneasVerif/aeneas.git"
+  @ aeneasRev / "backends/lean"
+'''
+EC_LAKEFILE = '''name = "EllipticCurve"
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.35.0"
+
+[[lean_lib]]
+name = "EllipticCurve"
+'''
+
+
+def test_requires_move_in_both_lakefile_formats_and_nothing_else():
+    out = bump.write_require(DALEK_LAKEFILE, "EllipticCurve", "a" * 40, lean=True, git_url="/w/lib-elliptic-curve")
+    assert bump.require_spec(out, "EllipticCurve", lean=True) == {"git": "/w/lib-elliptic-curve", "rev": "a" * 40}
+    assert out.replace("/w/lib-elliptic-curve", "https://github.com/Beneficial-AI-Foundation/elliptic-curve.git") \
+        .replace("a" * 40, "4015c7cfab714640e77500bdbde6e64face3fbaa") == DALEK_LAKEFILE
+    # Aeneas' rev is an expression over AENEAS_VERSION.txt: not a require this moves.
+    with pytest.raises(ValueError):
+        bump.require_spec(DALEK_LAKEFILE, "aeneas", lean=True)
+    out = bump.write_require(EC_LAKEFILE, "mathlib", "v4.36.0", lean=False)
+    assert out == EC_LAKEFILE.replace('rev = "v4.35.0"', 'rev = "v4.36.0"')
+    with pytest.raises(ValueError):  # a Reservoir require has no git line to point at a local copy
+        bump.write_require(EC_LAKEFILE, "mathlib", "v4.36.0", lean=False, git_url="/w/x")
+    out = bump.write_require(LAKEFILE, "vcvio", "v4.36.0", lean=False)
+    assert bump.read_pin("lakefile.toml", out) == "nightly-2026.11.03-ab34bd2" and 'rev = "v4.36.0"' in out
+
+
+def test_the_release_names_the_mathlib_and_the_lean_tag():
+    aeneas = 'require mathlib from git\n  "https://github.com/leanprover-community/mathlib4.git" @ "v4.36.0"\n'
+    assert bump.mathlib_rev(aeneas) == "v4.36.0" and bump.mathlib_rev("package x") is None
+    assert bump.lean_tag("leanprover/lean4:v4.36.0\n") == "v4.36.0"
+
+
+def project_with(tmp_path, name, text):
+    proj = tmp_path / "tree"
+    proj.mkdir(parents=True, exist_ok=True)
+    (proj / name).write_text(text)
+    return proj
+
+
+def test_an_outside_library_moves_to_its_tag_only_if_the_tag_exists(tmp_path):
+    lakefile = LAKEFILE.replace("https://example.org/vcvio", "https://github.com/Verified-zkEVM/VCV-io")
+    facts = {**FACTS, "lean": LEAN_NEW}
+    asked = []
+    b = bare_bump(tmp_path / "a")
+    b.api = lambda path: asked.append(path) or {"ref": "refs/tags/v4.36.0"}
+    proj = project_with(tmp_path / "a", "lakefile.toml", lakefile)
+    assert b.move_dependency({"package": "vcvio", "lean_tag": True}, facts, proj) is True
+    assert asked == ["/repos/Verified-zkEVM/VCV-io/git/ref/tags/v4.36.0"]
+    assert 'rev = "v4.36.0"' in (proj / "lakefile.toml").read_text()
+    assert b.record["moved"] == [{"package": "vcvio", "from": "keep-me", "how": "lean-tag", "to": "v4.36.0", "ok": True}]
+
+    def no_tag(path):
+        raise RuntimeError("404")
+    b2 = bare_bump(tmp_path / "b")
+    b2.api = no_tag
+    proj = project_with(tmp_path / "b", "lakefile.toml", lakefile)
+    assert b2.move_dependency({"package": "vcvio", "lean_tag": True}, facts, proj) is False
+    assert b2.record["outcome"] == "dependency-behind" and 'rev = "keep-me"' in (proj / "lakefile.toml").read_text()
+    rec = record("dependency-behind") | {"moved": b2.record["moved"]}
+    assert bump.classify(rec, None).startswith("blocked on dependencies still on the old Lean (`vcvio`)")
+    assert "| `vcvio` | `keep-me` | ❌ not moved | the upstream tag for the new Lean (no tag v4.36.0 upstream) |" \
+        in bump.pr_body(rec, None)
+
+
+def library_bump(tmp_path, outcome, verdict=None):
+    lib = bump.Bump.__new__(bump.Bump)
+    lib.clone = tmp_path / "lib-elliptic-curve"
+    lib.record = {"outcome": outcome, "bump_commit": "b" * 40}
+    if verdict:
+        lib.record.update({"repair": {"verdict": verdict}, "repair_commit": "c" * 40})
+    return lib
+
+
+def test_a_baif_library_is_required_from_its_repaired_local_commit(tmp_path):
+    facts = {**FACTS, "lean": LEAN_NEW}
+    dep = {"package": "EllipticCurve", "target": "elliptic-curve"}
+    b = bare_bump(tmp_path / "a")
+    b.libraries = {"EllipticCurve": library_bump(tmp_path, "broken", "accepted")}
+    proj = project_with(tmp_path / "a", "lakefile.lean", DALEK_LAKEFILE)
+    assert b.move_dependency(dep, facts, proj) is True
+    spec = bump.require_spec((proj / "lakefile.lean").read_text(), "EllipticCurve", lean=True)
+    assert spec == {"git": str(tmp_path / "lib-elliptic-curve"), "rev": "c" * 40}
+    body = bump.pr_body(record() | {"moved": b.record["moved"]}, None)
+    assert "| `EllipticCurve` | `4015c7c` | `ccccccc` | BAIF library, bumped first (`elliptic-curve`: accepted); " \
+           "required from the local copy for this run: its own PR merges first |" in body
+    # Nothing to repair: the bump commit itself.
+    b2 = bare_bump(tmp_path / "b")
+    b2.libraries = {"EllipticCurve": library_bump(tmp_path, "built")}
+    proj = project_with(tmp_path / "b", "lakefile.lean", DALEK_LAKEFILE)
+    assert b2.move_dependency(dep, facts, proj) is True and b2.record["moved"][0]["to"] == "b" * 40
+    # Partly repaired, or not built at all: the target cannot build on it, and stops.
+    for lib in (library_bump(tmp_path, "broken", "partially-accepted"), library_bump(tmp_path, "setup-failed")):
+        b3 = bare_bump(tmp_path / f"c-{lib.record['outcome']}")
+        b3.libraries = {"EllipticCurve": lib}
+        proj = project_with(tmp_path / f"c-{lib.record['outcome']}", "lakefile.lean", DALEK_LAKEFILE)
+        assert b3.move_dependency(dep, facts, proj) is False and b3.record["outcome"] == "dependency-behind"
+        assert (proj / "lakefile.lean").read_text() == DALEK_LAKEFILE
+
+
+def test_a_library_bump_reads_as_its_own_row_and_pr():
+    lib = {"target": "elliptic-curve", "github": "Beneficial-AI-Foundation/elliptic-curve", "library": True,
+           "from": {"tag": None, "lean": "leanprover/lean4:v4.35.0", "mathlib": "v4.35.0"},
+           "to": {**FACTS, "mathlib": "v4.36.0", "url": "https://example.org/rel"}, "outcome": "broken",
+           "steps": [{"step": "build", "ok": True, "seconds": 60}], "build": {"ok": False}}
+    rep = {"verdict": "accepted", "broken": {"proofs": [{}, {}, {}], "statements": []},
+           "repairs": [{"theorem": f"EC.t{i}", "outcome": "repaired"} for i in range(3)], "totals": {"cost_usd": 0.65}}
+    c = bump.issue_comment([(lib, rep, None), (record(), REPORT, None)], "t")
+    row = next(ln for ln in c.splitlines() if ln.startswith("| elliptic-curve |"))
+    assert "library: Mathlib `v4.35.0` → `v4.36.0`" in row and "| 3 (3 proofs, 0 statements) | 3 |" in row
+    body = bump.pr_body(lib, rep)
+    assert body.startswith("Automated Lean and Mathlib update by self-healing-fv, to what Aeneas")
+    assert "| Mathlib | `v4.35.0` | `v4.36.0` |" in body and "Charon" not in body
+    assert "**Repaired by the bot (3), accepted by the gate:**" in body

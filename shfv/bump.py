@@ -117,6 +117,67 @@ def write_pin(kind: str, text: str, tag: str) -> str:
     return out
 
 
+def _lean_require(name: str) -> re.Pattern:
+    # `require EllipticCurve from git "<url>" @ "<rev>"` (dalek's lakefile.lean); a rev that is an
+    # expression (`@ aeneasRev / "backends/lean"`) does not match and is not ours to move.
+    return re.compile(rf'(require\s+«?{re.escape(name)}»?\s+from\s+git\s+")([^"]+)("\s*@\s*")([^"]+)(")')
+
+
+def require_spec(text: str, name: str, lean: bool) -> dict:
+    """The git URL and rev of the Lake require `name`, in a lakefile.toml or (`lean`) a lakefile.lean."""
+    if lean:
+        hits = _lean_require(name).findall(text)
+        if len(hits) != 1:
+            raise ValueError(f"lakefile.lean: expected one `require {name} from git \"…\" @ \"…\"`, found {len(hits)}")
+        return {"git": hits[0][1], "rev": hits[0][3]}
+    reqs = [r for r in tomllib.loads(text).get("require", []) if r.get("name") == name]
+    if len(reqs) != 1:
+        raise ValueError(f"lakefile.toml: expected one [[require]] named {name}, found {len(reqs)}")
+    return {"git": reqs[0].get("git"), "rev": reqs[0].get("rev"), "scope": reqs[0].get("scope")}
+
+
+def write_require(text: str, name: str, rev: str, lean: bool, git_url: str | None = None) -> str:
+    """`text` with the require `name` moved to `rev` (and to `git_url` if given), every other byte
+    unchanged. Used for the dependencies a bump moves first (`[[bump.dependencies]]`)."""
+    if lean:
+        pat = _lean_require(name)
+        out, n = pat.subn(lambda m: m.group(1) + (git_url or m.group(2)) + m.group(3) + rev + m.group(5), text)
+        if n != 1:
+            raise ValueError(f"lakefile.lean: expected one `require {name}`, found {n}")
+    else:
+        blocks = re.split(r"(?m)^(?=\[)", text)
+        hits = [i for i, b in enumerate(blocks) if b.startswith("[[require]]")
+                and re.search(rf'(?m)^\s*name\s*=\s*"{re.escape(name)}"\s*$', b)]
+        if len(hits) != 1:
+            raise ValueError(f"lakefile.toml: expected one [[require]] named {name}, found {len(hits)}")
+        b, n = re.subn(r'(?m)^(\s*rev\s*=\s*")[^"]*(")', rf"\g<1>{rev}\g<2>", blocks[hits[0]])
+        if n != 1:
+            raise ValueError(f"lakefile.toml: the {name} [[require]] has {n} rev lines, expected 1")
+        if git_url:
+            b, n = re.subn(r'(?m)^(\s*git\s*=\s*")[^"]*(")', lambda m: m.group(1) + git_url + m.group(2), b)
+            if n != 1:  # a `scope = …` require (Reservoir) has no git line to point elsewhere
+                raise ValueError(f"lakefile.toml: the {name} [[require]] has no git line")
+        blocks[hits[0]] = b
+        out = "".join(blocks)
+    spec = require_spec(out, name, lean)
+    if spec["rev"] != rev or (git_url and spec["git"] != git_url):
+        raise ValueError(f"the written {name} require does not read back")
+    return out
+
+
+def mathlib_rev(lakefile_lean: str) -> str | None:
+    """The Mathlib rev Aeneas' own Lean library requires (backends/lean/lakefile.lean): what a
+    library bumped for this release moves to, so that Lake resolves one Mathlib for both."""
+    m = re.search(r'require\s+mathlib\s+from\s+git\s+"[^"]+"\s*@\s*"([^"]+)"', lakefile_lean)
+    return m.group(1) if m else None
+
+
+def lean_tag(lean: str) -> str:
+    """`leanprover/lean4:v4.36.0` → `v4.36.0`: the tag Lean libraries such as VCVio and Mathlib cut
+    for each Lean release."""
+    return lean.strip().split(":")[-1]
+
+
 def set_yaml_scalars(text: str, values: dict[str, str]) -> str:
     """Set quoted scalars in a block-style YAML file by dotted key path (`aeneas.release.lean`),
     keeping comments and layout. Every path must exist exactly once; a list or flow value is out of
@@ -196,7 +257,11 @@ def release_facts(api, release: dict) -> dict:
     commit = api(f"/repos/{AENEAS}/commits/{short}")["sha"]
     charon = charon_pin(content(api, AENEAS, "charon-pin", commit))
     rust = re.search(r'(?m)^channel\s*=\s*"([^"]+)"', content(api, CHARON, "rust-toolchain", charon))
-    return {"tag": release["tag_name"], "commit": commit, "charon_commit": charon,
+    try:
+        mathlib = mathlib_rev(content(api, AENEAS, "backends/lean/lakefile.lean", commit))
+    except Exception:  # only libraries bumped first need it; they stop with a reason if it is missing
+        mathlib = None
+    return {"tag": release["tag_name"], "commit": commit, "charon_commit": charon, "mathlib": mathlib,
             "lean": content(api, AENEAS, "backends/lean/lean-toolchain", commit).strip(),
             "rust_channel": rust.group(1) if rust else None, "published_at": release.get("published_at"),
             "sha256": {a["name"]: (a.get("digest") or "").removeprefix("sha256:") or None
@@ -252,8 +317,14 @@ class Bump:
         self.threads = lean_threads or self.cfg["lean"].get("lean_num_threads", 8)
         out.mkdir(parents=True, exist_ok=True)
         self.log = out / "bump.log"
-        self.record: dict = {"target": self.target, "github": self.cfg["github"], "base": self.base,
-                             "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "steps": []}
+        # The repo a bump branches from: BAIF's fork for a target that is not BAIF's (upstream dalek).
+        self.record: dict = {"target": self.target, "github": self.cfg["bump"].get("repo", self.cfg["github"]),
+                             "base": self.base, "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                             "steps": []}
+        if self.cfg["bump"].get("library"):
+            self.record["library"] = True
+        self.api = None  # set by main(), for the dependencies' tags
+        self.libraries: dict[str, "Bump"] = {}  # package → the library's own bump, run first (main())
 
     def save(self) -> None:
         (self.out / "bump.json").write_text(json.dumps(self.record, indent=1, ensure_ascii=False))
@@ -328,8 +399,12 @@ class Bump:
             (proj / "lean-toolchain").write_text(facts["lean"] + "\n")
             written.append("lean-toolchain")
         self.step("pins", {"seconds": round(time.time() - t0), "files": written})
+        deps = self.cfg["bump"].get("dependencies", [])
+        for d in deps:
+            if not self.move_dependency(d, facts, proj):
+                return False
         env = self.env()
-        steps = [("lake update", ["lake", "update", "aeneas"])]
+        steps = [("lake update", ["lake", "update", "aeneas", *[d["package"] for d in deps]])]
         steps += [("install", c) for c in self.cfg["bump"].get("install", [])]
         steps += [("extract", c) for c in self.cfg["bump"].get("extract", [])]
         for name, cmd in steps:
@@ -376,6 +451,112 @@ class Bump:
         self.save()
         return True
 
+    def lakefile(self, proj: Path) -> tuple[Path, bool]:
+        lean = proj / "lakefile.lean"
+        return (lean, True) if lean.is_file() else (proj / "lakefile.toml", False)
+
+    def stop(self, row: dict) -> bool:
+        """A dependency could not be moved: the bump cannot build, and it is not about Aeneas."""
+        self.record.setdefault("moved", []).append({**row, "ok": False})
+        self.record["outcome"] = "dependency-behind"
+        self.save()
+        return False
+
+    def move_dependency(self, d: dict, facts: dict, proj: Path) -> bool:
+        """Move one `[[bump.dependencies]]` entry before `lake update`, so that Lake resolves one Lean
+        and one Mathlib (`lagging`). Two kinds, both mechanical:
+          target   a library of BAIF's with its own target config and `[bump] library = true`
+                   (elliptic-curve): main() bumps and repairs it first, in its own clone; this repo
+                   then requires that commit from the local clone. For a PR, the library's PR merges
+                   first and the require then names the merged commit (not built: publishing).
+          lean_tag an outside library (VCVio): its rev moves to the upstream tag named after the new
+                   Lean (`v4.36.0`), if that tag exists. Its code is never touched.
+        Anything else holds the bump back and is named by `dependencies()`."""
+        pkg = d["package"]
+        path, lean = self.lakefile(proj)
+        spec = require_spec(path.read_text(), pkg, lean)
+        row = {"package": pkg, "from": spec["rev"]}
+        t0 = time.time()
+        if d.get("target"):
+            lib = self.libraries.get(pkg)
+            rec = lib.record if lib else {}
+            ok = rec.get("outcome") == "built" or bool(rec.get("repair_commit") and
+                                                       (rec.get("repair") or {}).get("verdict") == "accepted")
+            row.update({"how": "library", "target": d["target"], "library_outcome": rec.get("outcome"),
+                        "library_verdict": (rec.get("repair") or {}).get("verdict")})
+            if not ok:
+                return self.stop(row)
+            rev = rec.get("repair_commit") or rec["bump_commit"]
+            path.write_text(write_require(path.read_text(), pkg, rev, lean, git_url=str(lib.clone)))
+            row.update({"to": rev, "local": True})
+        elif d.get("lean_tag"):
+            tag = lean_tag(facts["lean"])
+            m = re.match(r"https://github\.com/([^/]+/[^/]+?)(?:\.git)?/?$", spec.get("git") or "")
+            row.update({"how": "lean-tag", "to": tag})
+            exists = False
+            if m and self.api:
+                try:
+                    exists = bool(self.api(f"/repos/{m.group(1)}/git/ref/tags/{tag}"))
+                except Exception:
+                    exists = False
+            if not exists:
+                return self.stop({**row, "reason": f"no tag {tag} upstream"})
+            path.write_text(write_require(path.read_text(), pkg, tag, lean))
+        else:
+            raise SystemExit(f"[[bump.dependencies]] {pkg}: needs `target` or `lean_tag`")
+        self.record.setdefault("moved", []).append({**row, "ok": True})
+        self.step(f"move {pkg}", {"seconds": round(time.time() - t0), "result": f"{row['from']} → {row['to']}"})
+        return True
+
+    def bump_library(self, facts: dict) -> bool:
+        """A BAIF Lean library bumped for an Aeneas release (`[bump] library = true`): no Aeneas and no
+        extraction, only its Lean and Mathlib moved to the release's (`mathlib_rev`), then build. The
+        repair is the same as for a target (main()). False at the first failure."""
+        tag = facts["tag"]
+        branch = f"shfv/aeneas-{tag}"
+        tree = self.work / f"bump-{self.target}-{tag}"
+        self.record.update({"branch": branch, "tree": str(tree), "to": facts})
+        if tree.exists():  # left by an earlier run, possibly of a clone since replaced (library())
+            sh(["git", "-C", str(self.clone), "worktree", "remove", "--force", str(tree)], self.clone, self.log)
+            if tree.exists():
+                import shutil
+                shutil.rmtree(tree)
+        if not self.step("branch", sh(["git", "-C", str(self.clone), "worktree", "add", "-B", branch, str(tree),
+                                       self.base], self.clone, self.log)):
+            return False
+        proj = tree / self.lean_root if self.lean_root else tree
+        path, lean = self.lakefile(proj)
+        old = require_spec(path.read_text(), "mathlib", lean)
+        self.record["from"] = {"tag": None, "lean": (proj / "lean-toolchain").read_text().strip(),
+                               "mathlib": old["rev"]}
+        if not facts.get("mathlib"):
+            self.step("pins", {"rc": 1, "seconds": 0, "tail": ["the release's Mathlib rev is unknown"]})
+            self.record["outcome"] = "setup-failed"
+            self.save()
+            return False
+        (proj / "lean-toolchain").write_text(facts["lean"] + "\n")
+        path.write_text(write_require(path.read_text(), "mathlib", facts["mathlib"], lean))
+        self.step("pins", {"seconds": 0, "files": [path.name, "lean-toolchain"]})
+        env = self.env()
+        if not self.step("lake update", sh(["lake", "update", "mathlib"], proj, self.log, env)):
+            self.record["outcome"] = "setup-failed"
+            self.save()
+            return False
+        sh(["git", "-C", str(tree), "add", "-A"], tree, self.log)
+        msg = (f"Bump Lean and Mathlib for Aeneas {tag}\n\n{self.record['from']['lean']} → {facts['lean']}, "
+               f"Mathlib {old['rev']} → {facts['mathlib']} (what Aeneas {tag} requires).\n"
+               "Made by self-healing-fv (shfv bump).")
+        if not self.step("commit", sh(["git", *IDENTITY, "-C", str(tree), "commit", "-q", "-m", msg], tree, self.log)):
+            return False
+        self.record["bump_commit"] = git(tree, "rev-parse", "HEAD")
+        self.step("cache", sh(["lake", "exe", "cache", "get"], proj, self.log, env))
+        r = sh(["lake", "build", *self.cfg["lean"].get("build_targets", [])], proj, self.log, env)
+        self.record["build"] = {"ok": r["rc"] == 0, "seconds": r["seconds"]}
+        self.step("build", {**r, "build_rc": r["rc"], "rc": 0})
+        self.record["outcome"] = "built" if r["rc"] == 0 else "broken"
+        self.save()
+        return True
+
     def dependencies(self, proj: Path, facts: dict, updated: bool) -> bool:
         """After `lake update aeneas`: record the packages still on another Lean (`lagging`). False, with
         the outcome `dependency-behind`, when Mathlib is behind, or when the update failed and some
@@ -416,7 +597,8 @@ class Bump:
         tag = self.record["to"]["tag"]
         args = [sys.executable, "-m", "shfv.cli", "repair", "--target", self.target, "--config", str(cfg_copy),
                 "--repo", str(self.clone), "--base", self.base, "--head", self.record["bump_commit"],
-                "--title", f"Bump Aeneas to {tag}", "--work", str(work), "--runs", str(runs), *extra]
+                "--title", (f"Bump Lean and Mathlib for Aeneas {tag}" if self.record.get("library") else
+                            f"Bump Aeneas to {tag}"), "--work", str(work), "--runs", str(runs), *extra]
         if per_run_usd is not None:
             args += ["--per-run-usd", str(per_run_usd)]
         env = self.env()
@@ -469,7 +651,9 @@ def classify(rec: dict, rep: dict | None) -> str:
         return f"setup failed, not about Aeneas{why}"
     if rec.get("outcome") == "dependency-behind":
         lag = rec.get("dependencies") or {}
-        names = ", ".join(f"`{d['name']}`" for d in lag.get("direct", [])) or "inherited packages"
+        held = [m["package"] for m in rec.get("moved", []) if not m.get("ok")] or \
+            [d["name"] for d in lag.get("direct", [])]
+        names = ", ".join(f"`{n}`" for n in held) or "inherited packages"
         return f"blocked on dependencies still on the old Lean ({names}), not about Aeneas"
     if rec.get("outcome") == "built" or (rep or {}).get("verdict") == "no-break":
         return "no break"
@@ -502,6 +686,11 @@ def left_items(rep: dict | None) -> list[dict]:
                     "lean": e.get("reason") or "",
                     "blocked_by": e.get("blocked_by") or []})
     return out
+
+
+def shortrev(rev: str | None) -> str:
+    """A rev for a table: a commit to 7 characters, a tag as it is."""
+    return (rev or "?")[:7] if re.fullmatch(r"[0-9a-f]{40}", rev or "") else (rev or "?")
 
 
 def short_tag(tag: str | None) -> str:
@@ -588,7 +777,10 @@ def issue_comment(runs: list[tuple[dict, dict | None, dict | None]], when: str, 
            "|---|---|---|---|---|---|---|---|---|"]
     for (rec, rep, urls), r in zip(runs, rows):
         name = (r["repo"] or "?").split("/")[-1]
-        if r["to"]:
+        if rec.get("library"):
+            ml = ((rec.get("from") or {}).get("mathlib"), (rec.get("to") or {}).get("mathlib"))
+            rng = "library: Mathlib " + " → ".join(f"`{shortrev(x)}`" for x in ml)
+        elif r["to"]:
             rng = f"[`{short_tag(r['from'])}…{short_tag(r['to'])}`]({r['range_url']})" if r["range_url"] else \
                 f"`{short_tag(r['from'])}…{short_tag(r['to'])}`"
             rng += f" ({plural(r['commits'], 'commit')})" if r["commits"] is not None else ""
@@ -629,10 +821,16 @@ def pr_body(rec: dict, rep: dict | None) -> str:
     what is left, with a label and the upstream cause for each."""
     to, frm = rec.get("to") or {}, rec.get("from") or {}
     rng = rec.get("range") or {}
-    out = [f"Automated Aeneas update by self-healing-fv: `{frm.get('tag')}` → `{to.get('tag')}`.", "",
-           "| | Before | After |", "|---|---|---|",
-           f"| Aeneas | `{frm.get('tag')}` | [`{to.get('tag')}`]({to.get('url')}) |",
-           f"| Charon (from Aeneas' `charon-pin`) | `{(frm.get('charon_commit') or '?')[:7]}` | `{(to.get('charon_commit') or '?')[:7]}` |"]
+    if rec.get("library"):
+        out = [f"Automated Lean and Mathlib update by self-healing-fv, to what Aeneas [`{to.get('tag')}`]({to.get('url')}) "
+               "requires, so that the repos that use this library can move to that Aeneas.", "",
+               "| | Before | After |", "|---|---|---|",
+               f"| Mathlib | `{shortrev(frm.get('mathlib'))}` | `{shortrev(to.get('mathlib'))}` |"]
+    else:
+        out = [f"Automated Aeneas update by self-healing-fv: `{frm.get('tag')}` → `{to.get('tag')}`.", "",
+               "| | Before | After |", "|---|---|---|",
+               f"| Aeneas | `{frm.get('tag')}` | [`{to.get('tag')}`]({to.get('url')}) |",
+               f"| Charon (from Aeneas' `charon-pin`) | `{(frm.get('charon_commit') or '?')[:7]}` | `{(to.get('charon_commit') or '?')[:7]}` |"]
     pins = ((rep or {}).get("inputs") or {}).get("pin_changes") or {}
     for k, label in (("lean", "Lean"), ("mathlib", "Mathlib")):
         if k in pins:
@@ -644,6 +842,19 @@ def pr_body(rec: dict, rep: dict | None) -> str:
         out.append(f"| Lean (from Aeneas) | `{(frm.get('lean') or '?').split(':')[-1]}` | `{to['lean'].split(':')[-1]}` |")
     if rng.get("url"):
         out += ["", f"Aeneas changes: [{plural(rng.get('total') or 0, 'commit')}]({rng['url']})."]
+    if moved := rec.get("moved"):
+        out += ["", "Dependencies moved first, so that Lake resolves one Lean and one Mathlib:", "",
+                "| Package | From | To | How |", "|---|---|---|---|"]
+        for m in moved:
+            if m.get("how") == "library":
+                how = (f"BAIF library, bumped first (`{m['target']}`: "
+                       + (m.get("library_verdict") or m.get("library_outcome") or "not run") + ")")
+                if m.get("local"):
+                    how += "; required from the local copy for this run: its own PR merges first"
+            else:
+                how = "the upstream tag for the new Lean" + (f" ({m['reason']})" if m.get("reason") else "")
+            out.append(f"| `{m['package']}` | `{shortrev(m.get('from'))}` | "
+                       f"{'`' + shortrev(m.get('to')) + '`' if m.get('ok') else '❌ not moved'} | {how} |")
     out += ["", "| Step | Result | Time |", "|---|---|---|"]
     for s in rec.get("steps", []):
         res = "ok" if s["ok"] else f"failed (exit {s.get('rc')})"
@@ -711,17 +922,50 @@ def main(target: str, clone: Path, base: str, to: str | None, work: Path, out: P
     if facts is None or check:
         print(json.dumps({k: b.record.get(k) for k in ("from", "to", "range")}, indent=1))
         return 0
+    b.api = api
+    key = api_key if auth == "api-key" else None
+    rows = []
+    # BAIF libraries this target requires go first, each bumped and repaired in its own clone
+    # (`[[bump.dependencies]]` with `target`); the target then requires the library's local commit.
+    # A library is repaired even with --no-repair (which stops the target after its build): the
+    # target cannot build at all until its library does.
+    for d in b.cfg["bump"].get("dependencies", []):
+        if d.get("target"):
+            lib = library(d["target"], b.work, b.out / "deps" / d["target"], lean_threads)
+            lib_rep = None
+            if lib.bump_library(facts) and lib.record.get("outcome") == "broken":
+                lib_rep = lib.repair(work.expanduser(), lib.out / "runs", per_run_usd, repair_args, key)
+            (lib.out / "pr-body.md").write_text(pr_body(lib.record, lib_rep) + "\n")
+            lib.record["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            lib.save()
+            b.libraries[d["package"]] = lib
+            rows.append((lib.record, lib_rep, None))
     rep = None
     if b.bump(facts) and b.record.get("outcome") == "broken" and not no_repair:
-        rep = b.repair(work.expanduser(), out.expanduser() / "runs", per_run_usd, repair_args,
-                       api_key if auth == "api-key" else None)
+        rep = b.repair(work.expanduser(), out.expanduser() / "runs", per_run_usd, repair_args, key)
     (b.out / "pr-body.md").write_text(pr_body(b.record, rep) + "\n")
     when = b.record["started_at"][:16].replace("T", " ") + " UTC"
-    (b.out / "issue-comment.md").write_text(issue_comment([(b.record, rep, None)], when) + "\n")
+    (b.out / "issue-comment.md").write_text(issue_comment([*rows, (b.record, rep, None)], when) + "\n")
     b.record["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     b.save()
     print(b.out / "pr-body.md")
     return 0 if b.record.get("outcome") in ("built", "broken", "up-to-date") else 1
+
+
+def library(target: str, work: Path, out: Path, lean_threads: int | None) -> Bump:
+    """A fresh clone of a BAIF library's default branch (a throwaway, under `work`), and its Bump."""
+    with open(ROOT / "targets" / f"{target}.toml", "rb") as f:
+        cfg = tomllib.load(f)
+    if not cfg.get("bump", {}).get("library"):
+        raise SystemExit(f"targets/{target}.toml: a dependency bumped first needs [bump] library = true")
+    clone = work / f"lib-{target}"
+    if clone.exists():
+        import shutil
+        shutil.rmtree(clone)
+    work.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "clone", "--quiet", f"https://github.com/{cfg['bump'].get('repo', cfg['github'])}",
+                    str(clone)], check=True)
+    return Bump(target, clone, "HEAD", work, out, lean_threads)
 
 
 def comment_main(records: list[Path], when: str | None, run_url: str | None, pr: bool = False) -> int:

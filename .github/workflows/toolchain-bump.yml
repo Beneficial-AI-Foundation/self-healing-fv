@@ -61,10 +61,11 @@ jobs:
           rows = []
           for f in sorted(Path("targets").glob("*.toml")):
               cfg = tomllib.loads(f.read_text())
-              if "bump" not in cfg or (os.environ["TARGET"] and f.stem != os.environ["TARGET"]):
+              # A library ([bump] library = true) is bumped inside the run of a target that requires it.
+              if "bump" not in cfg or cfg["bump"].get("library") or (os.environ["TARGET"] and f.stem != os.environ["TARGET"]):
                   continue
               subprocess.run(["git", "clone", "--quiet", "--filter=blob:none", "--no-checkout",
-                              f"https://github.com/{cfg['github']}", f"/tmp/{f.stem}"], check=True)
+                              f"https://github.com/{cfg['bump'].get('repo', cfg['github'])}", f"/tmp/{f.stem}"], check=True)
               args = ["python3", "-m", "shfv.cli", "bump", "--check", "--target", f.stem, "--repo", f"/tmp/{f.stem}",
                       "--out", f"/tmp/check-{f.stem}"] + (["--to", os.environ["TO"]] if os.environ["TO"] else [])
               out = json.loads(subprocess.run(args, capture_output=True, text=True, check=True).stdout)
@@ -109,7 +110,8 @@ jobs:
           npm install -g @anthropic-ai/claude-code
       - name: Clone the target (read-only)
         run: |
-          repo=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["github"])' "targets/$TARGET.toml")
+          # [bump] repo: BAIF's fork for a target that is not BAIF's (upstream dalek)
+          repo=$(python3 -c 'import sys, tomllib; c = tomllib.load(open(sys.argv[1], "rb")); print(c["bump"].get("repo", c["github"]))' "targets/$TARGET.toml")
           git clone --quiet "https://github.com/$repo" "$RUNNER_TEMP/target"
       - name: Bump, extract, build, repair
         env:
