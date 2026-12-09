@@ -78,6 +78,11 @@ aeneas_pin = "lakefile.toml"
 release_config = "rust/aeneas-config.yml"
 install = ["npm ci", "npm run aeneas-install -- --release"]
 extract = ["npm run aeneas-extract"]
+# Lake requires that must move with the toolchain (shfv/bump.py, move_dependency). VCVio (Verified-zkEVM)
+# cuts a tag per Lean release. Not listed: curve25519-dalek, BAIF's fork pinned at an older commit whose
+# layout predates the fork's current one; moving it is a human change, and the bump names it as the
+# blocker (dependency-behind, 2026-12-08).
+dependencies = [{package = "VCVio", lean_tag = true}]
 
 # Same list prices as targets/dalek-lean-verify.toml (source and verification there).
 [prices."claude-opus-5-5"]

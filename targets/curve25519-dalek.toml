@@ -62,6 +62,18 @@ extraction_check = "Check Aeneas Extraction"
 runner = "self-healing-fv"
 
 # USD per million tokens; as in dalek-lean-verify.toml (read 2026-10-26).
+[bump]
+# The scheduled Aeneas update (DESIGN.md §9.7) branches from BAIF's fork, never upstream: a human opens
+# the upstream PR. The pin is AENEAS_VERSION.txt (read by lakefile.lean and the install script); both
+# scripts run in the Lake project (repo_lean_root). aeneas-translate.sh uses GNU `sed -i`: on macOS,
+# put gnu-sed's gnubin first on PATH. Extraction takes about 11 minutes.
+repo = "Beneficial-AI-Foundation/curve25519-dalek-fork"
+aeneas_pin = "AENEAS_VERSION.txt"
+install = ["scripts/aeneas-install.sh"]
+extract = ["scripts/aeneas-translate.sh"]
+# elliptic-curve does not build on the Mathlib a newer Aeneas brings (2026-12-04): bump and repair it first.
+dependencies = [{package = "EllipticCurve", target = "elliptic-curve"}]
+
 [prices."claude-opus-5-5"]
 input = 4.0
 output = 20.0

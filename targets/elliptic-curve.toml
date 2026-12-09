@@ -42,6 +42,12 @@ sweep = true
 [live]
 enabled = false
 
+[bump]
+# Bumped first for the targets that require it (curve25519-dalek): no Aeneas and no extraction, only
+# lean-toolchain and the Mathlib rev moved to what the Aeneas release requires (shfv/bump.py,
+# bump_library), then the same repair as any target.
+library = true
+
 # USD per million tokens; as in dalek-lean-verify.toml (read 2026-10-26).
 [prices."claude-opus-5-5"]
 input = 4.0
