@@ -424,5 +424,5 @@ def test_a_library_bump_reads_as_its_own_row_and_pr():
     assert "library: Mathlib `v4.35.0` → `v4.36.0`" in row and "| 3 (3 proofs, 0 statements) | 3 |" in row
     body = bump.pr_body(lib, rep)
     assert body.startswith("Automated Lean and Mathlib update by self-healing-fv, to what Aeneas")
-    assert "| Mathlib | `v4.35.0` | `v4.36.0` |" in body and "Charon" not in body
+    assert "| Mathlib (the require) | `v4.35.0` | `v4.36.0` |" in body and "Charon" not in body
     assert "**Repaired by the bot (3), accepted by the gate:**" in body

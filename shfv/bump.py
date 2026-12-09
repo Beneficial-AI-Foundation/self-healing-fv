@@ -825,7 +825,7 @@ def pr_body(rec: dict, rep: dict | None) -> str:
         out = [f"Automated Lean and Mathlib update by self-healing-fv, to what Aeneas [`{to.get('tag')}`]({to.get('url')}) "
                "requires, so that the repos that use this library can move to that Aeneas.", "",
                "| | Before | After |", "|---|---|---|",
-               f"| Mathlib | `{shortrev(frm.get('mathlib'))}` | `{shortrev(to.get('mathlib'))}` |"]
+               f"| Mathlib (the require) | `{shortrev(frm.get('mathlib'))}` | `{shortrev(to.get('mathlib'))}` |"]
     else:
         out = [f"Automated Aeneas update by self-healing-fv: `{frm.get('tag')}` → `{to.get('tag')}`.", "",
                "| | Before | After |", "|---|---|---|",
@@ -836,6 +836,8 @@ def pr_body(rec: dict, rep: dict | None) -> str:
         if k in pins:
             a, b = pins[k]
             fmt = (lambda x: (x or "none").split(":")[-1]) if k == "lean" else (lambda x: (x or "none")[:7])
+            if rec.get("library") and k == "mathlib":
+                label = "Mathlib (resolved commit)"
             out.append(f"| {label} | `{fmt(a)}` | `{fmt(b)}` |")
     if "lean" not in pins and to.get("lean") and frm.get("lean") != to.get("lean"):
         # No repair ran (the bump stopped early): the Lean change comes from the releases themselves.
