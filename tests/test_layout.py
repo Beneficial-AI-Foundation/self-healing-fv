@@ -118,3 +118,41 @@ def test_without_fetched_dependencies_the_src_dirs_come_from_lakefile_toml(tmp_p
     res = layout.check(tmp_path, {**cfg, "lean": {**cfg["lean"], "root_modules": ["Lib", "Gone"]}}, list(files))
     assert any("root module Gone" in p for p in res["problems"])
     assert layout.lakefile_src_dirs(tmp_path / "nowhere") is None
+
+
+GUARD = "/-- info: 'Lib.t' depends on axioms: [propext] -/\n#guard_msgs in\n#print axioms Lib.t\n"
+CHECK = "import Lib\n" + GUARD
+
+
+def test_unlisted_check_module_is_warned():
+    """Upstream curve25519-dalek's ForHumans/AxiomCheck.lean: a file no root imports that checks the
+    axioms the proofs use. Unlisted, every stubbed state fails it and the gate cannot decide
+    (DESIGN.md §4.5). A check of statements alone (dalek's Coverage.lean) passes with stubs."""
+    files = {**FILES, "Lib/AxiomCheck.lean": CHECK,
+             "Lib/Coverage.lean": "import Lib\n/-- info: ok -/\n#guard_msgs in\n#eval \"ok\"\n",
+             "Lib/Doc.lean": "-- #print axioms Lib.t, in a comment only\ntheorem d : True := trivial\n"}
+    res = run(files=files)
+    w = warned(res)
+    assert "list it in [lean] check_modules" in w["Lib/AxiomCheck.lean"]
+    assert "Lib/Doc.lean" not in w and "Lib/Coverage.lean" not in w
+    assert "Lib/AxiomCheck.lean" in res["classes"]["audited"]
+    # An imported file that inspects axioms is part of what the gate audits, not a check module.
+    files = {**files, "Lib.lean": FILES["Lib.lean"] + "import Lib.Guarded\n", "Lib/Guarded.lean": GUARD}
+    assert "Lib/Guarded.lean" not in warned(run(files=files))
+
+
+def test_listed_check_module_has_its_own_class():
+    files = {**FILES, "Lib/AxiomCheck.lean": CHECK}
+    cfg = {**CFG, "lean": {**CFG["lean"], "check_modules": ["Lib.AxiomCheck"]}}
+    res = run(cfg, files)
+    assert res["classes"]["check_modules"] == ["Lib/AxiomCheck.lean"]
+    assert "Lib/AxiomCheck.lean" not in warned(res) and not res["problems"]
+    assert "check modules 1" in layout.summary({**res, "lake": True})[0]
+
+
+def test_listed_check_module_missing_or_imported_is_a_problem():
+    cfg = {**CFG, "lean": {**CFG["lean"], "check_modules": ["Lib.Gone", "Lib.Specs"]}}
+    res = run(cfg)
+    assert any("check module Lib.Gone has no tracked source file" in p for p in res["problems"])
+    assert any("check module Lib.Specs is imported by a root module" in p for p in res["problems"])
+    assert "Lib/Specs.lean" in res["classes"]["audited"] and not res["classes"]["check_modules"]

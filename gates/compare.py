@@ -76,7 +76,7 @@ import re
 from collections import Counter
 
 from . import extents, inventory, leandecls, patch, scope, version
-from .snapshot import config_hash, module_file, module_of, protected
+from .snapshot import check_modules, config_hash, module_file, module_of, protected
 
 BASE3 = {"propext", "Classical.choice", "Quot.sound"}
 SORRY = "sorryAx"
@@ -169,6 +169,18 @@ def preconditions(cfg: dict, base: dict, broken: dict, cand: dict, reference: st
     elif not b_dirs == k_dirs == c_dirs:
         out.append("the snapshots place the project's modules in different source directories: "
                    f"base {base.get('src_dirs')}, broken {broken.get('src_dirs')}, candidate {cand.get('src_dirs')}")
+    # Check modules (DESIGN.md §4.5, decided 2026-12-07): each snapshot must say how each one did. The
+    # base has no stubs, so nothing is skipped there: it must pass every check.
+    for name, s in (("base", base), ("broken", broken), ("candidate", cand)):
+        got = (s.get("checks") or {}).get("modules", {})
+        out += [f"{name} snapshot: {p}" for p in (s.get("checks") or {}).get("problems", [])]
+        # Only the three results the snapshot gives; anything else (none, `unknown`, malformed) cannot
+        # be relied on (Codex review, 2026-12-07: `null` was accepted).
+        out += [f"{name} snapshot has no result for check module {m}" for m in check_modules(cfg)
+                if got.get(m) not in ("passed", "failed", "blocked")]
+    for m, st in ((base.get("checks") or {}).get("modules", {})).items():
+        if st != "passed":
+            out.append(f"base snapshot: check module {m} {st}; nothing is stubbed there, so it must pass")
     b = base.get("build", {})
     if not b.get("ok"):
         out.append("base snapshot: the base did not build" + (" (timed out)" if b.get("timeout") else ""))
@@ -535,6 +547,27 @@ def compare(cfg: dict, base: dict, broken: dict, cand: dict, diff: str, referenc
 
     # --- G3 clean build of exactly (stubbed broken state + diff).
     v3 = []
+    # Check modules (DESIGN.md §4.5, decided 2026-12-07, Dana): a target's own checks over the audited
+    # modules (dalek's AxiomCheck: every spec theorem uses only allowed axioms). Any stub fails such a
+    # check, so it may fail only where proofs are stubbed: in the stubbed broken state if it has stubs,
+    # in a component candidate that keeps some (listed, like the excluded region). A complete candidate,
+    # or one that keeps no stub, must pass every check as written. The config names only what may fail
+    # under stubs; it never loosens what is accepted.
+    excluded_checks = []
+    k_checks = (broken.get("checks") or {}).get("modules", {})
+    c_checks = (cand.get("checks") or {}).get("modules", {})
+    for m in check_modules(cfg):
+        if k_checks.get(m) != "passed" and not (bset or outside):
+            unavailable.append(f"check module {m} fails in the stubbed broken state, which has no stub: a check "
+                               "is skipped only while proofs are stubbed")
+        if c_checks.get(m) != "passed":
+            if component and kept_stubs:
+                excluded_checks.append({"module": m, "status": c_checks.get(m)})
+            else:
+                v3.append({"check": "G3", "module": m,
+                           "msg": f"check module {m} {c_checks.get(m)} in the candidate"
+                                  + (", which keeps no stub" if component else "")
+                                  + ": every check must pass where no proof is stubbed"})
     if cand.get("applied_diff_sha256") != hashlib.sha256(diff.encode()).hexdigest():
         v3.append({"check": "G3", "msg": "candidate snapshot was not built from this diff"})
     try:
@@ -675,7 +708,7 @@ def compare(cfg: dict, base: dict, broken: dict, cand: dict, diff: str, referenc
             "acceptance": acceptance,
             # Component acceptance (§4.3): what the verdict does not cover, and what waits on a stub.
             "excluded": {"modules": sorted(xmods), "declarations": excluded_decls[:500],
-                         "declarations_n": len(excluded_decls)},
+                         "declarations_n": len(excluded_decls), "checks": excluded_checks},
             "kept_stubs": sorted(kept_stubs), "blocked": blocked,
             # `#guard_msgs` checks the snapshots blanked, and what each printed declaration rests on.
             "guards": {"broken": k_guards, "candidate": c_guards}}

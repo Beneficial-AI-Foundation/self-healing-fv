@@ -180,10 +180,71 @@ def protected(cfg: dict, path: str) -> str | None:
     return None
 
 
+def check_modules(cfg: dict) -> list[str]:
+    """The target's check modules (`[lean] check_modules`; DESIGN.md §4.5, decided 2026-12-07, Dana):
+    modules of the repo's own that check the audited ones (dalek's `ForHumans.AxiomCheck`, a
+    `#guard_msgs` that every spec theorem uses only allowed axioms). Every stub fails such a check,
+    so it may fail where proofs are stubbed, and must pass where none are."""
+    return list(cfg["lean"].get("check_modules", []))
+
+
+def check_status(cfg: dict, tree: Path, build: dict, mods: dict, status: dict, imports: dict,
+                 dirs: dict[str, str]) -> dict:
+    """{"modules": {check module: passed | failed | blocked | unknown}, "problems": [...]}. A check
+    module must have a source file, and must stand outside the audited modules (nothing they import):
+    otherwise it would be part of what it checks, and its failure a failure of the audited modules.
+    `blocked`: a project module it imports, directly or through others (audited or not), failed or
+    is blocked, so Lake did not build it. `passed` needs evidence: the whole build succeeded, or it
+    did not time out and every failure is explained (each audited module has its status, and every
+    failed module is audited or a check module). Anything else is `unknown` (Codex review,
+    2026-12-07: a check blocked through an unaudited module read as passed)."""
+    out: dict = {"modules": {}, "problems": []}
+    failed = set(build.get("failed_modules", []))
+    checks = check_modules(cfg)
+    explained = (not build.get("timeout") and failed <= set(status) | set(checks)
+                 and all(st in ("observed", "failed", "blocked") for st in status.values()))
+    for m in checks:
+        f = module_file(m, dirs)
+        if not (tree / f).is_file():
+            out["problems"].append(f"check module {m} has no source file ({f})")
+            out["modules"][m] = "unknown"
+            continue
+        if m in mods:
+            out["problems"].append(f"check module {m} is imported by the audited modules; a check module must "
+                                   "stand outside what it checks")
+        # Its project import closure: every module with a source file in the tree, audited or not.
+        seen, todo, unreadable = set(), [m], False
+        while todo:
+            x = todo.pop()
+            deps = imports.get(module_file(x, dirs), [])
+            if isinstance(deps, str):  # Lean could not read its header
+                out["problems"].append(f"check module {m}: {module_file(x, dirs)}: {deps}")
+                unreadable = True
+                continue
+            for i in deps:
+                if i not in seen and module_file(i, dirs) in imports:
+                    seen.add(i)
+                    todo.append(i)
+        if unreadable:
+            s = "unknown"
+        elif m in failed:
+            s = "failed"
+        elif any(i in failed or status.get(i) in ("failed", "blocked") for i in seen):
+            s = "blocked"
+        elif build.get("ok") or explained:
+            s = "passed"
+        else:
+            s = "unknown"
+        out["modules"][m] = s
+    return out
+
+
 def run_build(tree: Path, cfg: dict, log: Path | None, dirs: dict[str, str] | None = None) -> dict:
     env = {**os.environ, "LEAN_NUM_THREADS": str(cfg["lean"].get("lean_num_threads", 8))}
     t0 = time.time()
-    p = proc.run(["lake", "build", *cfg["lean"]["build_targets"]], tree, env,
+    # Check modules are built by name as well: whatever the targets' globs say, their result is then
+    # this build's, never an older `.olean`'s (DESIGN.md §4.5, check modules).
+    p = proc.run(["lake", "build", *cfg["lean"]["build_targets"], *check_modules(cfg)], tree, env,
                  timeout=60 * cfg["lean"].get("build_timeout_minutes", 90))
     out, rc = p.stdout + p.stderr + ("\nTIMEOUT" if p.timed_out else ""), p.returncode
     if log:
@@ -475,14 +536,15 @@ def snapshot(cfg: dict, tree: Path, *, clean: bool = False, apply_diff: Path | N
     built_tree = shadow / workspace_project(cfg) if shadow is not None else tree
     try:
         return _fingerprint(result, cfg, tree, built_tree, build, mods, extracted, audited, dirs,
-                            changed_paths if apply_diff is not None else None, t0)
+                            changed_paths if apply_diff is not None else None, t0, imports)
     finally:
         if shadow is not None:
             shutil.rmtree(shadow.parent, ignore_errors=True)
 
 
 def _fingerprint(result: dict, cfg: dict, tree: Path, built_tree: Path, build: dict, mods: dict, extracted: set,
-                 audited: list[str], dirs: dict[str, str], changed_paths: list[str] | None, t0: float) -> dict:
+                 audited: list[str], dirs: dict[str, str], changed_paths: list[str] | None, t0: float,
+                 imports: dict | None = None) -> dict:
     """The module statuses, records and kernel replay from `built_tree` (the tree, or its copy with
     blanked checks), and the sources from `tree` itself."""
     failed = set(build["failed_modules"]) & set(mods)
@@ -496,11 +558,17 @@ def _fingerprint(result: dict, cfg: dict, tree: Path, built_tree: Path, build: d
             if imp not in blocked and imp not in failed:
                 blocked.add(imp); stack.append(imp)
     # A failed build with no failing project module (dependency fetch, timeout, ...) says
-    # nothing about any module: their status is unknown, not observed.
-    unknown = not build["ok"] and not failed
+    # nothing about any module: their status is unknown, not observed. Unless every failure is a
+    # check module's (DESIGN.md §4.5, 2026-12-07): nothing audited imports one, so Lake built the
+    # audited modules regardless (dalek's AxiomCheck under stubs made all 553 unknown).
+    checks_only = bool(build["failed_modules"]) and set(build["failed_modules"]) <= set(check_modules(cfg)) \
+        and not build.get("timeout")
+    unknown = not build["ok"] and not failed and not checks_only
     status = {m: "unknown" if unknown else "failed" if m in failed else "blocked" if m in blocked else "observed"
               for m in audited}
     result["modules"] = status
+    if check_modules(cfg):
+        result["checks"] = check_status(cfg, tree, build, mods, status, imports or {}, dirs)
     result["extracted_modules"] = sorted(extracted & set(mods))
     observed = [m for m in audited if status[m] == "observed"]
     records, info = stmtcanon(built_tree, cfg, observed) if observed else ({}, {"ok": True, "records": 0})

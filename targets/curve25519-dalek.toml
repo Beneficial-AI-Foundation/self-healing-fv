@@ -23,6 +23,10 @@ root_modules = ["ForHumans", "Proofs"]
 # Both are frozen: a statement in Proofs/ (a helper lemma) is as frozen as one in ForHumans/. The
 # human fix of PR 933 changed one such helper statement (SIXTEEN_P_spec); see the replay notes.
 source_roots = ["ForHumans/", "Proofs/"]
+# The repo's own check (DESIGN.md §4.5, 2026-12-07): a `#guard_msgs` that every spec theorem uses only
+# the allowed axioms. Nothing audited imports it; it fails while proofs are stubbed, and a complete
+# repair must pass it.
+check_modules = ["ForHumans.AxiomCheck"]
 lean_num_threads = 8
 
 [protected]

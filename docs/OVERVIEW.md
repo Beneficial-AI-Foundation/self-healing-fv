@@ -103,10 +103,11 @@ When the gate accepts a repair, these checks passed:
 - **On a live PR, the reference is the PR as written.** The gate checks only the bot's edits: the bot may not change any statement, definition, trusted model or axiom the PR head has, nor add `sorry` or axioms beyond the head's. What the PR itself changed relative to its base (a statement, a model it refreshed, an axiom it added, a library) is *not judged by the gate*. The audit lists it at the top of the report, which says so: "The gate checked only the bot's edits, against this PR as written. The changes the PR itself made are listed below; the gate did not judge them. A reviewer should."
 - **On a historical replay, the reference is the base commit**, as before, so results stay comparable.
 
-Three more rules:
+More rules:
 
 - **Inherited `sorry` is accepted, but flagged.** The target repos still have unproved lemmas at the base. A repair may depend on them only if it adds no `sorry` of its own and reaches the same unproved lemmas its old proof reached. Such acceptances carry a flag, so results can be counted with and without them. The same goes for modules where the kernel replay stops early at a proof by native code (`native_decide`, `bv_decide`) that was already there at the base.
 - **A partial acceptance covers what it names.** When some theorems escalate, the repairs the gate accepts each rest on nothing still broken; modules that cannot be built yet are listed as not covered, and the patch never carries a `sorry`.
+- **The target's own checks still count.** A repo can check its proofs in Lean, for example "every spec theorem uses only these axioms". Such a check fails while a proof is stubbed, so the gate lets it fail then, and only then: the base must pass it, and so must a complete repair. A check inside a proof module is handled on its own. A separate file that nothing imports (curve25519-dalek's `ForHumans/AxiomCheck.lean`) must be listed in the target config, `[lean] check_modules` (CLI.md section 7).
 - **The gate fails closed.** If an input is missing or incomplete (the base did not build, a snapshot is from another gate version, no kernel checker exists for the toolchain), the verdict is `gate-unavailable`. Nothing is accepted.
 - **It is tested against cheating.** Planted-violation tests try statement edits, added hypotheses, deleted theorems, `sorry`, new axioms, `native_decide`, edits to protected files, and an unchecked theorem added from inside a proof. Each must be rejected. They run with `uv run pytest`.
 
