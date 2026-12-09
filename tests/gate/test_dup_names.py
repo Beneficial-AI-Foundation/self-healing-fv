@@ -9,8 +9,9 @@ own record, keyed `<name>//<module>`, and every module that sees a copy is finge
 the environment Lean built it in. A reference to the name names every copy its module sees.
 
 The toy: `dup_lemma` is declared in Toy.DupA (proved) and Toy.DupB (`sorry`, an unproved lemma at the
-base). Toy.UseA imports DupA, Toy.UseB imports DupB, and the root Toy imports both, so an environment
-with everything keeps DupA's. The change re-extracts `double`, breaking `use_a`, `use_b` and
+base). Toy.UseA imports DupA, Toy.UseB imports DupB, and the root Toy imports UseB first, so an environment
+with everything keeps DupA's value (Lean keeps the value of the copy loaded last;
+`test_the_shared_environment_hides_the_unproved_copy` checks it). The change re-extracts `double`, breaking `use_a`, `use_b` and
 `double_spec`. A repair of `use_b` through `dup_lemma` rests on DupB's `sorry`: in the shared
 environment it would have looked clean.
 """
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 
 import pytest
 
@@ -35,7 +37,8 @@ VIA_DUP = "by\n  unfold double\n  simp only [List.sum_cons, List.sum_nil]\n  hav
 SPEC_OLD = "theorem double_spec (x : Nat) : double x = 2 * x := by\n  unfold double\n  omega\n"
 A, B = "Toy.DupA", "Toy.DupB"
 STUBS = ["Toy/Specs.lean::double_spec", "Toy/UseA.lean::use_a", "Toy/UseB.lean::use_b"]
-# Toy.Top imports both copies and uses the name: Lean keeps DupA's (imported first).
+# Toy.Top imports both copies and uses the name: in its own environment Lean keeps DupB's value (loaded
+# last) and DupA's module (loaded first).
 TOP = "import Toy.DupA\nimport Toy.DupB\n\ntheorem top_uses (x : Nat) : x + 0 = x := dup_lemma x\n"
 # The extracted-copy variant (Codex review, 2026-12-07): DupE, a module nothing audits (configured as
 # extracted), declares the proved copy; the root imports it after UseB. The gate before the review saw
@@ -62,7 +65,7 @@ def make_env(root, ext: bool) -> dict:
             (t / "Toy/DupE.lean").write_text(DUP_A)
         else:
             (t / "Toy.lean").write_text((t / "Toy.lean").read_text()
-                                        + "import Toy.UseA\nimport Toy.UseB\nimport Toy.Top\n")
+                                        + "import Toy.UseB\nimport Toy.UseA\nimport Toy.Top\n")
             (t / "Toy/DupA.lean").write_text(DUP_A)
             (t / "Toy/UseA.lean").write_text(use("A", body))
             (t / "Toy/Top.lean").write_text(TOP)
@@ -165,6 +168,19 @@ def test_repairs_next_to_both_copies_are_accepted(env, reference):
     """use_a may rest on DupA's `dup_lemma`, which is proved."""
     v = run(env, "good", VIA_DUP, FIX, reference=reference)
     assert v["verdict"] == "accepted", (v["unavailable"], v["failed_checks"], v["checks"].get("G2"))
+
+
+def test_the_shared_environment_hides_the_unproved_copy(env):
+    """The premise of the planted tests: with every module loaded, `dup_lemma` is DupA's proved copy, so
+    a record from the shared environment would make a repair through DupB's `sorry` look clean."""
+    probe = env["root"] / "base" / "Probe.lean"
+    probe.write_text("import Toy\n#print axioms dup_lemma\n")
+    try:
+        r = subprocess.run(["lake", "env", "lean", str(probe)], cwd=env["root"] / "base", capture_output=True,
+                           text=True, timeout=300)
+    finally:
+        probe.unlink()
+    assert r.returncode == 0 and "dup_lemma" in r.stdout and "sorryAx" not in r.stdout, (r.stdout, r.stderr)
 
 
 # ------------------------------------------------------------------ planted violations
