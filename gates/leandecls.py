@@ -103,7 +103,10 @@ def components(name: str) -> list[str] | None:
     """The parts of a dotted Lean name, each without its `«»` quotes (`N.«a.b».c` → N, a.b, c), or
     None if it does not split cleanly (an unclosed `«`, a stray `»`, an empty part). Names are compared
     by parts, never as strings: a dot inside a quoted part is not a namespace boundary, so
-    `«p.«a b».c` (parts `p.«a b`, `c`) is not a `«a b».c` (Codex review of the quoted-name change)."""
+    `«p.«a b».c` (parts `p.«a b`, `c`) is not a `«a b».c` (Codex review of the quoted-name change).
+    A record key `<name>//<module>` (one name declared in several modules, `split_key`) gives its
+    name's parts."""
+    name = split_key(name)[0]
     out, i, n = [], 0, len(name)
     while True:
         if name.startswith("«", i):
@@ -125,6 +128,24 @@ def components(name: str) -> list[str] | None:
         if name[i] != "." or i + 1 == n:
             return None
         i += 1
+
+
+def split_key(key: str) -> tuple[str, str | None]:
+    """(name, module) of a record key: `<name>//<module>` for a name that several modules declare
+    (gates/snapshot.py, `qualified`), else (key, None). `//` is read only outside `«»`: Lean prints
+    a name part with `/` in quotes, so the first `//` outside them is the qualifier."""
+    i, n = 0, len(key)
+    while i < n:
+        if key[i] == "«":
+            j = key.find("»", i + 1)
+            if j < 0:
+                return key, None
+            i = j + 1
+        elif key.startswith("//", i):
+            return key[:i], key[i + 2:]
+        else:
+            i += 1
+    return key, None
 
 
 def is_record_of(record: str, written: str) -> bool:

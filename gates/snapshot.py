@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import guards, kernel, leandecls, patch, proc, version
@@ -329,10 +330,10 @@ def guard_rebuild(ws: Path, project: str, cfg: dict, build: dict, dirs: dict[str
 IMPORT_CONFLICT_RE =re.compile(r"import .* failed, environment already contains|environment already contains")
 
 
-def _stmtcanon_batch(tree: Path, cfg: dict, modules: list[str]) -> proc.Result:
+def _stmtcanon_batch(tree: Path, cfg: dict, modules: list[str], extra: list[str] = ()) -> proc.Result:
     env = {**os.environ, "LEAN_NUM_THREADS": str(cfg["lean"].get("lean_num_threads", 8))}
     return proc.run(["lake", "env", "lean", "--run", str(STMTCANON), "--import", ",".join(modules),
-                     "--module", ",".join(modules)], tree, env,
+                     "--module", ",".join(modules), *extra], tree, env,
                     timeout=60 * cfg["lean"].get("stmtcanon_timeout_minutes", 30))
 
 
@@ -358,21 +359,42 @@ def normalize_axioms(axioms: list[str], native: list[str] | None = None) -> list
     return sorted({NATIVE if a in known else a for a in axioms})
 
 
-def stmtcanon(tree: Path, cfg: dict, modules: list[str]) -> tuple[dict[str, dict], dict]:
+def _lines(p: proc.Result) -> list[dict]:
+    out = []
+    for line in p.stdout.splitlines():
+        if line.startswith("{"):
+            r = json.loads(line)
+            if "axioms" in r:
+                r["axioms"] = normalize_axioms(r["axioms"], r.get("native_axioms", []))
+            out.append(r)
+    return out
+
+
+def stmtcanon(tree: Path, cfg: dict, modules: list[str],
+              imports: dict[str, list[str]] | None = None) -> tuple[dict[str, dict], dict]:
     """Fingerprint the declarations of `modules`, loading them all into one environment if possible.
     Modules that each build can still be impossible to load together (two dependencies declaring
     the same constant, seen in a broken state of dalek PR 535). Then the module set is split in
     halves, recursively, and each group is fingerprinted in its own environment. A declaration's
     record depends only on its own module and what that module imports, which load together
     (the module built), so it does not depend on the group. The split is deterministic, so the
-    broken and candidate snapshots split the same module set the same way."""
+    broken and candidate snapshots split the same module set the same way.
+
+    That holds unless two modules declare one name (DESIGN.md §4.5, one name declared in several
+    modules): Lean loads two theorems of one name and one type together and keeps one constant, so
+    in a shared environment the record of a module that sees both copies, or of one copy, may
+    describe the other. Then every module that sees a copy is fingerprinted again alone, in the
+    environment its own imports give, which is what Lean used when it built that module
+    (`_own_environments`). `imports` is the project's {module: imports} (project_modules); without
+    it, a duplicated name makes the snapshot fail."""
     t0 = time.time()
-    records: dict[str, dict] = {}
-    info: dict = {"ok": True, "batches": 0, "duplicate_lines": 0}
+    lines: list[dict] = []
+    dups: dict[str, set[str]] = {}
+    info: dict = {"ok": True, "batches": 0}
     todo = [list(modules)]
     while todo:
         group = todo.pop()
-        p = _stmtcanon_batch(tree, cfg, group)
+        p = _stmtcanon_batch(tree, cfg, group, ["--duplicates"])
         info["batches"] += 1
         if p.timed_out:
             return {}, {"ok": False, "seconds": round(time.time() - t0), "records": 0, "timeout": True,
@@ -382,21 +404,132 @@ def stmtcanon(tree: Path, cfg: dict, modules: list[str]) -> tuple[dict[str, dict
             todo += [group[:half], group[half:]]
             info["split"] = True
             continue
-        for line in p.stdout.splitlines():
-            if not line.startswith("{"):
-                continue
-            r = json.loads(line)
-            if "axioms" in r:
-                r["axioms"] = normalize_axioms(r["axioms"], r.get("native_axioms", []))
-            if r["name"] in records:
-                info["duplicate_lines"] += 1
-                continue
-            records[r["name"]] = r
+        for r in _lines(p):
+            if "duplicate" in r:
+                dups.setdefault(r["duplicate"], set()).update(r["modules"])
+            else:
+                lines.append(r)
         if p.returncode != 0:
             info["ok"] = False
             info["stderr"] = (p.stderr or p.stdout)[-3000:]
+    by_name: dict[str, list[dict]] = {}
+    for r in lines:
+        by_name.setdefault(r["name"], []).append(r)
+    # A name two groups of a split each record (no environment loaded both copies).
+    for n, rs in by_name.items():
+        if len(rs) > 1:
+            dups.setdefault(n, set()).update(r.get("module") for r in rs)
+    project = set(imports or {}) | set(modules)
+    dups = {n: ms for n, ms in dups.items() if ms & project}  # names only libraries declare: theirs
+    if not dups:
+        records = {n: rs[0] for n, rs in by_name.items()}
+    elif imports is None or any(m not in imports for m in modules):
+        # Which modules see a copy is read from the graph; a module missing from it would look like
+        # one that imports nothing, and keep a shared-environment record (Codex review, 2026-12-08).
+        return {}, {**info, "ok": False, "seconds": round(time.time() - t0), "records": 0,
+                    "duplicates": {n: sorted(ms) for n, ms in dups.items()},
+                    "stderr": "a name declared in several modules, and no import graph covering every audited "
+                              f"module (e.g. {next((m for m in modules if m not in (imports or {})), '?')}): "
+                              "the gate cannot tell which modules see a copy"}
+    elif any(len(ms) < 2 or not ms <= project for ms in dups.values()):
+        bad = sorted(n for n, ms in dups.items() if len(ms) < 2 or not ms <= project)
+        return {}, {**info, "ok": False, "seconds": round(time.time() - t0), "records": 0,
+                    "duplicates": {n: sorted(ms) for n, ms in dups.items()},
+                    "stderr": f"a name declared in several modules that the gate cannot place, e.g. {bad[0]} "
+                              f"({', '.join(sorted(dups[bad[0]]))}): one copy in a dependency"}
+    else:
+        records, own = _own_environments(tree, cfg, modules, imports, by_name, dups)
+        info.update(own)
+    if dups:
+        info["duplicates"] = {n: sorted(ms) for n, ms in sorted(dups.items())}
     info.update(seconds=round(time.time() - t0), records=len(records),
                 errors=sum("error" in r for r in records.values()))
+    return records, info
+
+
+def _sees(imports: dict[str, list[str]], m: str) -> set[str]:
+    """`m` and every project module it imports, directly or not."""
+    seen, todo = {m}, [m]
+    while todo:
+        for i in imports.get(todo.pop(), []):
+            if i in imports and i not in seen:
+                seen.add(i)
+                todo.append(i)
+    return seen
+
+
+def _own_environments(tree: Path, cfg: dict, modules: list[str], imports: dict[str, list[str]],
+                      by_name: dict[str, list[dict]], dups: dict[str, set[str]]) -> tuple[dict[str, dict], dict]:
+    """The records when some names are declared by several project modules (`dups`; DESIGN.md §4.5).
+
+    Each audited module that sees a copy (declares one, or imports one, directly or not) is
+    fingerprinted again alone, `--import M --module M`, with every audited module counting in `uses`
+    (`--audited`), as in the first pass. That environment is the one Lean built M in, so M's records
+    are right by construction; M's own copy is the only one there, since a module cannot declare a
+    name it imports. The first pass stands for every other module: it sees no copy.
+
+    Each copy's record is keyed `<name>//<module>`. Where a record refers to such a name (`uses`,
+    `sorry_sources`), it refers to every copy its module sees: exact when it sees one, and stricter
+    when it sees several (the axioms and `sorry` of the copy Lean kept there are already in its own
+    closure). It fails closed: an axiom with such a name, a reference to one whose module sees no
+    copy, or a first-pass record of a module the second pass does not give again is an `error`
+    record."""
+    declaring = set().union(*dups.values())
+    sees = {m: _sees(imports, m) for m in modules}
+    redo = sorted(m for m in modules if sees[m] & declaring)
+    audited = ",".join(modules)
+    jobs = max(1, int(cfg["lean"].get("stmtcanon_jobs", 2)))
+    with ThreadPoolExecutor(jobs) as ex:
+        runs = dict(zip(redo, ex.map(lambda m: _stmtcanon_batch(tree, cfg, [m], ["--audited", audited]), redo)))
+    info: dict = {"remade": len(redo), "stmtcanon_jobs": jobs}
+    failed = [m for m, p in runs.items() if p.timed_out or p.returncode != 0]
+    if failed:
+        p = runs[failed[0]]
+        info.update(ok=False, timeout=p.timed_out or None,
+                    stderr=f"StmtCanon on {failed[0]} alone: " + ("timed out" if p.timed_out else
+                                                                  (p.stderr or p.stdout)[-3000:]))
+    records: dict[str, dict] = {}
+    for n, rs in by_name.items():
+        if n not in dups and rs[0].get("module") not in runs:
+            records[n] = rs[0]
+    for m, p in runs.items():
+        got = {r["name"]: r for r in _lines(p) if "duplicate" not in r}
+        for n, r in got.items():
+            key = f"{n}//{m}" if n in dups else n
+            if r.get("module") != m:
+                records[key] = {"name": key, "module": m, "found": True,
+                                "error": f"in {m}'s own environment Lean attributes {n} to {r.get('module')}"}
+            elif n in dups and r.get("kind") == "axiom":
+                records[key] = {**r, "name": key, "error": "an axiom whose name several modules declare"}
+            else:
+                records[key] = {**r, "name": key}
+        for n, rs in by_name.items():
+            if n not in dups and rs[0].get("module") == m and n not in got:
+                records[n] = {"name": n, "module": m, "found": True,
+                              "error": f"recorded with all modules loaded, but not in {m}'s own environment"}
+        for n, ms in dups.items():
+            if m in ms and n not in got:
+                records[f"{n}//{m}"] = {"name": f"{n}//{m}", "module": m, "found": True,
+                                        "error": f"{m} declares {n}, but its own environment gives no record of it"}
+    for key, r in list(records.items()):
+        if "error" in r:
+            continue
+        seen = sees.get(r.get("module"), set())
+        new, lost = {}, []
+        for field in ("uses", "sorry_sources"):
+            out = set()
+            for x in r.get(field, []):
+                if x not in dups:
+                    out.add(x)
+                elif copies := dups[x] & seen:
+                    out |= {f"{x}//{d}" for d in copies}
+                else:
+                    lost.append(x)
+            new[field] = sorted(out)
+        if lost:
+            records[key] = {**r, "error": f"refers to {lost[0]}, which several modules declare, but sees none of them"}
+        else:
+            records[key] = {**r, **new}
     return records, info
 
 
@@ -571,7 +704,7 @@ def _fingerprint(result: dict, cfg: dict, tree: Path, built_tree: Path, build: d
         result["checks"] = check_status(cfg, tree, build, mods, status, imports or {}, dirs)
     result["extracted_modules"] = sorted(extracted & set(mods))
     observed = [m for m in audited if status[m] == "observed"]
-    records, info = stmtcanon(built_tree, cfg, observed) if observed else ({}, {"ok": True, "records": 0})
+    records, info = stmtcanon(built_tree, cfg, observed, mods) if observed else ({}, {"ok": True, "records": 0})
     result["stmtcanon"] = info
     result["records"] = records
     result["sources"] = {module_file(m, dirs): (tree / module_file(m, dirs)).read_text() for m in audited}
