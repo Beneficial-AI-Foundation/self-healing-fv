@@ -58,6 +58,26 @@ LEFT_LABEL = {"statement-must-change": "statement-must-change", "extraction-setu
 
 # ---------------------------------------------------------------- pins (pure)
 
+def lagging(manifest: dict, toolchains: dict[str, str | None], lean: str) -> dict:
+    """Which Lake packages still declare another Lean than the bump's, after `lake update aeneas`.
+    Lake keeps the first resolution of a shared package, so a dependency the target pins itself
+    (curve25519-dalek-fork, VCVio in libsignal-verify, 2026-12-08) can hold Mathlib on the old Lean,
+    and then the Mathlib cache and the build both fail. `direct` are the target's own requires (what
+    it would have to move first), `mathlib` is set when Mathlib itself is behind. `toolchains`: package
+    name → its lean-toolchain contents (None if it has none)."""
+    out: dict = {"lean": lean, "direct": [], "inherited": [], "mathlib": None}
+    for p in manifest.get("packages", []):
+        tc = toolchains.get(p["name"])
+        if not tc or tc == lean or p["name"] == "aeneas":
+            continue
+        row = {"name": p["name"].strip("«»"), "rev": p.get("rev"), "input_rev": p.get("inputRev"), "url": p.get("url"),
+               "lean": tc}
+        if p["name"] == "mathlib":
+            out["mathlib"] = row
+        (out["inherited"] if p.get("inherited") else out["direct"]).append(row)
+    return out
+
+
 def tag_commit(tag: str) -> str | None:
     """The short Aeneas commit a nightly tag names, or None for another kind of tag."""
     m = TAG_RE.match(tag.strip())
@@ -313,7 +333,10 @@ class Bump:
         steps += [("install", c) for c in self.cfg["bump"].get("install", [])]
         steps += [("extract", c) for c in self.cfg["bump"].get("extract", [])]
         for name, cmd in steps:
-            if not self.step(name, sh(cmd, proj, self.log, env)):
+            ok = self.step(name, sh(cmd, proj, self.log, env))
+            if name == "lake update" and not self.dependencies(proj, facts, ok):
+                return False
+            if not ok:
                 tail = "\n".join(self.record["steps"][-1]["tail"])
                 env_error = ENV_ERROR.search(tail)
                 self.record["outcome"] = "extraction-failed" if name == "extract" and not env_error else "setup-failed"
@@ -351,6 +374,35 @@ class Bump:
         self.step("build", {**r, "build_rc": r["rc"], "rc": 0})  # a failed build is what the repair step is for
         self.record["outcome"] = "built" if r["rc"] == 0 else "broken"
         self.save()
+        return True
+
+    def dependencies(self, proj: Path, facts: dict, updated: bool) -> bool:
+        """After `lake update aeneas`: record the packages still on another Lean (`lagging`). False, with
+        the outcome `dependency-behind`, when Mathlib is behind, or when the update failed and some
+        package is: the bump cannot build until those move first, and it is not about Aeneas. Only
+        trusted once the manifest has the new Aeneas (a failed resolution may leave the old one)."""
+        try:
+            manifest = json.loads((proj / "lake-manifest.json").read_text())
+        except (OSError, ValueError):
+            return True
+        aeneas = next((p for p in manifest.get("packages", []) if p["name"] == "aeneas"), {})
+        if not (aeneas.get("rev") or "").startswith(facts["commit"][:7]) and aeneas.get("inputRev") != facts["tag"]:
+            return True
+        pkgs = proj / manifest.get("packagesDir", ".lake/packages")
+        toolchains = {}
+        for p in manifest.get("packages", []):
+            # The manifest quotes names that are not identifiers (`«curve25519-dalek»`); the directory does not.
+            f = pkgs / p["name"].strip("«»") / (p.get("subDir") or "") / "lean-toolchain"
+            toolchains[p["name"]] = f.read_text().strip() if f.is_file() else None
+        lag = lagging(manifest, toolchains, facts["lean"])
+        if not (lag["direct"] or lag["inherited"]):
+            return True
+        self.record["dependencies"] = lag
+        self.save()
+        if lag["mathlib"] or not updated:
+            self.record["outcome"] = "dependency-behind"
+            self.save()
+            return False
         return True
 
     def repair(self, work: Path, runs: Path, per_run_usd: float | None, extra: list[str],
@@ -415,6 +467,10 @@ def classify(rec: dict, rep: dict | None) -> str:
     if rec.get("outcome") == "setup-failed":
         why = f": {code(rec['setup_error'], 60)}" if rec.get("setup_error") else ""
         return f"setup failed, not about Aeneas{why}"
+    if rec.get("outcome") == "dependency-behind":
+        lag = rec.get("dependencies") or {}
+        names = ", ".join(f"`{d['name']}`" for d in lag.get("direct", [])) or "inherited packages"
+        return f"blocked on dependencies still on the old Lean ({names}), not about Aeneas"
     if rec.get("outcome") == "built" or (rep or {}).get("verdict") == "no-break":
         return "no break"
     esc = [e.get("outcome") for e in (rep or {}).get("escalations", [])]
@@ -460,7 +516,7 @@ def cell(rec: dict, rep: dict | None) -> dict:
     if rec.get("outcome") == "up-to-date":
         extraction = "–"
     elif ext is None:
-        extraction = "not run" if rec.get("outcome") == "setup-failed" else "–"
+        extraction = "not run" if rec.get("outcome") in ("setup-failed", "dependency-behind") else "–"
     elif not ext["ok"]:
         extraction = "❌ failed"
     else:
@@ -480,6 +536,29 @@ def cell(rec: dict, rep: dict | None) -> dict:
             "broken_detail": (f"{plural(n_proofs, 'proof')}, {plural(n_stmts, 'statement')}" if rep else ""),
             "repaired": len(fixed), "left": labels, "class": classify(rec, rep),
             "cost": ((rep or {}).get("totals") or {}).get("cost_usd")}
+
+
+def dependency_lines(rec: dict) -> list[str]:
+    """What holds the bump back, from `lagging`: the target's own requires on another Lean, which a
+    human (or an earlier bump of that library) moves first, and Mathlib if it stayed behind."""
+    lag = rec.get("dependencies") or {}
+    if not (lag.get("direct") or lag.get("inherited")):
+        return []
+    new = (lag.get("lean") or "?").split(":")[-1]
+    out = [f"Still on another Lean than `{new}` after `lake update aeneas`:", "",
+           "| Package | Pinned at | Its Lean | Required by |", "|---|---|---|---|"]
+    for d in lag.get("direct", []) + [x for x in lag.get("inherited", []) if x["name"] == "mathlib"]:
+        rev = d.get("input_rev") if d.get("input_rev") and not re.fullmatch(r"[0-9a-f]{40}", d["input_rev"]) \
+            else (d.get("rev") or "?")[:7]
+        by = "this repo" if d in lag.get("direct", []) else "another dependency (Lake keeps the first it resolves)"
+        out.append(f"| `{d['name']}` | `{rev}` | `{d['lean'].split(':')[-1]}` | {by} |")
+    rest = [x["name"] for x in lag.get("inherited", []) if x["name"] != "mathlib"]
+    if rest:
+        out += ["", f"Also behind, through them: {names_list(rest, 8)}."]
+    if lag.get("direct"):
+        out += ["", "Move the packages this repo pins to a release for the new Lean first (a library of the same "
+                    "organization gets its own bump), then run the bump again."]
+    return out
 
 
 def scrub(line: str, rec: dict) -> str:
@@ -524,10 +603,11 @@ def issue_comment(runs: list[tuple[dict, dict | None, dict | None]], when: str, 
     for (rec, rep, _), r in zip(runs, rows):
         left = left_items(rep)
         ext = next((s for s in rec.get("steps", []) if s["step"] == "extract" and not s["ok"]), None)
-        if not left and not ext:
+        deps = dependency_lines(rec) if rec.get("outcome") == "dependency-behind" else []
+        if not left and not ext and not deps:
             continue
         name = (r["repo"] or "?").split("/")[-1]
-        body = []
+        body = list(deps)
         if ext:
             body += [f"Extraction failed (exit {ext['rc']}); the end of its log:", "", "```",
                      *[scrub(ln, rec).replace("```", "'''") for ln in ext["tail"][-15:]], "```"]
@@ -559,6 +639,9 @@ def pr_body(rec: dict, rep: dict | None) -> str:
             a, b = pins[k]
             fmt = (lambda x: (x or "none").split(":")[-1]) if k == "lean" else (lambda x: (x or "none")[:7])
             out.append(f"| {label} | `{fmt(a)}` | `{fmt(b)}` |")
+    if "lean" not in pins and to.get("lean") and frm.get("lean") != to.get("lean"):
+        # No repair ran (the bump stopped early): the Lean change comes from the releases themselves.
+        out.append(f"| Lean (from Aeneas) | `{(frm.get('lean') or '?').split(':')[-1]}` | `{to['lean'].split(':')[-1]}` |")
     if rng.get("url"):
         out += ["", f"Aeneas changes: [{plural(rng.get('total') or 0, 'commit')}]({rng['url']})."]
     out += ["", "| Step | Result | Time |", "|---|---|---|"]
@@ -570,6 +653,8 @@ def pr_body(rec: dict, rep: dict | None) -> str:
         out.append(f"| {s['step']}{what} | {res} | {s.get('seconds', 0)} s |")
     c = cell(rec, rep)
     out += ["", f"**Looks like:** {c['class']} (rule-based first guess)."]
+    if deps := dependency_lines(rec):
+        out += ["", *deps]
     if rep:
         fixed = [e["theorem"] for e in rep.get("repairs", []) if e.get("outcome") == "repaired"]
         if fixed:

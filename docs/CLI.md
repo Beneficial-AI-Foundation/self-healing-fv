@@ -158,6 +158,7 @@ uv run shfv bump-comment runs/bump/*/bump.json > issue-comment.md               
 - The bump is a new branch `shfv/aeneas-<tag>` in a worktree under `--work`; the clone's checkout and its other branches are not touched. It pushes nothing and posts nothing.
 - Steps, each with its command, exit status, time and log tail, go to `<out>/bump.json` (default `runs/bump/<target>-<time>/`), with the full log in `bump.log`. Then `pr-body.md` and `issue-comment.md`; the repair's own run is under `<out>/runs/`.
 - The token only reads Aeneas releases; it and `ANTHROPIC_API_KEY` leave the environment before the target's scripts run. With `--auth api-key` the key goes to the repair alone.
+- If Mathlib stays on the old Lean after `lake update aeneas` (a dependency the target pins itself holds it back), the run stops as `dependency-behind`, and the PR body lists the packages to move first.
 - `--to <tag>` bumps to a given release; `--no-repair` stops after the build; `--no-agent` runs the repair's sweep only.
 
 ## 4. Read the report
