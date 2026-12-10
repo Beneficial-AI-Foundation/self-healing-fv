@@ -27,6 +27,10 @@ on:
         description: "Per-run cost cap of each target's repair, USD"
         required: true
         default: "30"
+      runner:
+        description: "Runner label for every target instead of its own ([bump] runner, else [live] runner)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -44,6 +48,7 @@ jobs:
     env:
       TARGET: ${{ inputs.target }}
       TO: ${{ inputs.to }}
+      RUNNER: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -53,7 +58,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          [[ "$TARGET" =~ ^[a-z0-9-]*$ && ( -z "$TO" || "$TO" =~ ^nightly-[0-9.]+-[0-9a-f]+$ ) ]] || {
+          [[ "$TARGET" =~ ^[a-z0-9-]*$ && ( -z "$TO" || "$TO" =~ ^nightly-[0-9.]+-[0-9a-f]+$ ) && "$RUNNER" =~ ^[A-Za-z0-9._-]*$ ]] || {
             echo "::error::bad input"; exit 1; }
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os, subprocess, tomllib
@@ -70,8 +75,11 @@ jobs:
                       "--out", f"/tmp/check-{f.stem}"] + (["--to", os.environ["TO"]] if os.environ["TO"] else [])
               out = json.loads(subprocess.run(args, capture_output=True, text=True, check=True).stdout)
               if out.get("to"):
-                  rows.append({"target": f.stem, "to": out["to"]["tag"],
-                               "runner": cfg.get("live", {}).get("runner", "ubuntu-latest")})
+                  # [bump] runner and repair: dalek bumps on the free standard runner and skips its own
+                  # repair until it is repairable.
+                  runner = os.environ["RUNNER"] or cfg["bump"].get("runner") or cfg.get("live", {}).get("runner", "ubuntu-latest")
+                  rows.append({"target": f.stem, "to": out["to"]["tag"], "runner": runner,
+                               "repair": cfg["bump"].get("repair", True)})
           print(f"matrix={json.dumps({'include': rows})}")
           print(f"count={len(rows)}")
           PY
@@ -90,10 +98,20 @@ jobs:
       TO: ${{ matrix.to }}
       PER_RUN_USD: ${{ inputs.per_run_usd }}
       AGENT: ${{ inputs.agent }}
+      REPAIR: ${{ matrix.repair }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      # Mathlib is 5.5-7 GB per revision, a dalek bump with elliptic-curve first holds two, and a repair
+      # builds base and head again. The public standard runner had 87 GB free on /; dropping preinstalled
+      # SDKs we never use made it 110 GB (run 48481364507).
+      - name: Free disk space (standard runner)
+        if: startsWith(matrix.runner, 'ubuntu-')
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
       # What the targets' own extraction workflows install (SPQR and libsignal-verify aeneas.yml):
       # protoc for build.rs, GMP, and Node for the install and extract scripts. bubblewrap keeps the
       # key out of the agent's commands on Linux (docs/ACTIONS.md, run 2).
@@ -126,6 +144,8 @@ jobs:
           args=(--target "$TARGET" --repo "$RUNNER_TEMP/target" --to "$TO" --per-run-usd "$PER_RUN_USD"
                 --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/out")
           if [ "$AGENT" = "true" ]; then args+=(--auth api-key); else args+=(--no-agent); fi
+          # Stops the target after its build; its libraries are still repaired (shfv bump --no-repair).
+          if [ "$REPAIR" = "false" ]; then args+=(--no-repair); fi
           uv run shfv bump "${args[@]}"
       - name: Bundle the branch
         if: always()
@@ -134,6 +154,13 @@ jobs:
           [ -f "$rec" ] || exit 0
           branch=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("branch") or "")' "$rec")
           [ -z "$branch" ] || git -C "$RUNNER_TEMP/target" bundle create "$RUNNER_TEMP/out/branch.bundle" "$branch" ^origin/HEAD
+          # Each library bumped first (out/deps/<library>/), from its clone under the work directory.
+          for lrec in "$RUNNER_TEMP"/out/deps/*/bump.json; do
+            [ -f "$lrec" ] || continue
+            lib=$(basename "$(dirname "$lrec")")
+            lbranch=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("branch") or "")' "$lrec")
+            [ -z "$lbranch" ] || git -C "$RUNNER_TEMP/work/lib-$lib" bundle create "$(dirname "$lrec")/branch.bundle" "$lbranch" ^origin/HEAD || true
+          done
           cat "$RUNNER_TEMP/out/pr-body.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
@@ -147,6 +174,11 @@ jobs:
             ${{ runner.temp }}/out/repair.patch
             ${{ runner.temp }}/out/branch.bundle
             ${{ runner.temp }}/out/runs/*/latest/report.md
+            ${{ runner.temp }}/out/deps/*/bump.json
+            ${{ runner.temp }}/out/deps/*/pr-body.md
+            ${{ runner.temp }}/out/deps/*/repair.patch
+            ${{ runner.temp }}/out/deps/*/branch.bundle
+            ${{ runner.temp }}/out/deps/*/runs/*/latest/report.md
           if-no-files-found: ignore
 
   # Not built: needs a GitHub App installed on each target (contents and pull-requests write) and on
