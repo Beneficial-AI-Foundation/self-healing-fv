@@ -37,6 +37,12 @@ security find-generic-password -s anthropic-api-key -w | gh secret set ANTHROPIC
 
 Give the key its own spend limit with the provider (§9.3): that is the only limit that holds across runs.
 
+## Aeneas updates
+
+[`.github/workflows/toolchain-bump.yml`](../.github/workflows/toolchain-bump.yml) runs `shfv bump` (DESIGN.md §9.7, CLI.md "Bump Aeneas") for each target with a `[bump]` section. Manual dispatch only; the weekly cron and the publish job are parked. Inputs: `target` (empty: every one), `to` (a release tag), `agent`, `per_run_usd` (default 30) and `runner` (overrides every target's). Each target runs on its `[bump] runner`, else its `[live] runner`; `[bump] repair = false` stops the target after its build, while the libraries it requires are still repaired. The agent reads the `SHFV_ANTHROPIC_API_KEY` secret. Artifacts: `bump.json`, `pr-body.md`, `issue-comment.md`, the branch as `branch.bundle`, and the same under `deps/<library>/` for each library bumped first.
+
+The larger runner `self-healing-fv` stopped taking this repo's jobs after the repo went public (2026-11-02; a job queued on 2026-12-09 was never picked up), most likely because a runner group serves public repositories only if an org owner allows it in the group's settings (not confirmed: it needs an owner to look). Until then dalek bumps on the standard runner, without its own repair.
+
 ## Live runs (silent)
 
 [`.github/workflows/live.yml`](../.github/workflows/live.yml) is the step before shadow mode (DESIGN.md §3.6, §9): it runs the pipeline on the configured targets' open PRs instead of mined cases, and keeps the results here. It posts nothing to any target repo and needs no permission there: the targets are public, and this repo's own token reads them. Its permissions are `contents: read` and `actions: read` (the latter to list this repo's artifacts).

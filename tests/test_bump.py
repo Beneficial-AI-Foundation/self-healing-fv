@@ -126,6 +126,8 @@ def test_every_shipped_bump_section_names_a_readable_pin():
             assert not cfg["bump"].get("aeneas_pin") and not cfg["bump"].get("dependencies"), f.name
             continue
         assert cfg["bump"]["aeneas_pin"] and cfg["bump"].get("extract"), f.name
+        # Read by toolchain-bump.yml's detect job: a runner label, and whether the target itself is repaired.
+        assert isinstance(cfg["bump"].get("runner", ""), str) and isinstance(cfg["bump"].get("repair", True), bool), f.name
         for d in cfg["bump"].get("dependencies", []):
             assert bool(d.get("target")) != bool(d.get("lean_tag")), (f.name, d)
             if d.get("target"):

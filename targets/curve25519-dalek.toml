@@ -75,6 +75,11 @@ repo = "Beneficial-AI-Foundation/curve25519-dalek-fork"
 aeneas_pin = "AENEAS_VERSION.txt"
 install = ["scripts/aeneas-install.sh"]
 extract = ["scripts/aeneas-translate.sh"]
+# On the free standard runner, without dalek's own repair (toolchain-bump.yml): the bump, elliptic-curve's
+# repair, extraction and build fit its disk, and dalek is not repairable yet. Its repair needs the larger
+# runner (about 80 GB of disk in the October replays, docs/ACTIONS.md); set runner and repair back then.
+runner = "ubuntu-latest"
+repair = false
 # elliptic-curve does not build on the Mathlib a newer Aeneas brings (2026-12-04): bump and repair it first.
 dependencies = [{package = "EllipticCurve", target = "elliptic-curve"}]
 
