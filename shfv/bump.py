@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .brief import code, human_items, names_list, plural, where
+from .report import copy_advice
 
 ROOT = Path(__file__).resolve().parents[1]
 AENEAS = "AeneasVerif/aeneas"
@@ -661,6 +662,9 @@ def classify(rec: dict, rep: dict | None) -> str:
     if "extraction-setup" in esc:
         return "likely regression: extracted code does not build"
     stmts = [e for e in (rep or {}).get("escalations", []) if e.get("outcome") == "statement-must-change"]
+    if stmts and all(e.get("copy_of") for e in stmts):
+        # Only repo-local copies of upstream code broke (SPQR's HeaderLinter/, 2026-12-10): a re-copy, not a judgment.
+        return "toolchain change: a repo-local copy of upstream code needs re-copying"
     if stmts:
         # The pipeline records which changed extracted definitions each broken statement uses (S2).
         if any(e.get("extraction_change") for e in stmts):
@@ -675,7 +679,9 @@ def left_items(rep: dict | None) -> list[dict]:
     """Everything the bump PR leaves for a human: escalations and unrepaired proofs, each with a label."""
     if not rep:
         return []
-    out = [{**i, "label": LEFT_LABEL.get(i["outcome"], i["outcome"])} for i in human_items(rep)]
+    # A repo-local copy of upstream code (`[[copies]]` in the target config) is re-copied, not judged.
+    out = [{**i, "label": "upstream-copy" if i.get("copy_of") else LEFT_LABEL.get(i["outcome"], i["outcome"])}
+           for i in human_items(rep)]
     for e in rep.get("repairs", []):
         if e.get("outcome") == "repaired":
             continue
@@ -883,6 +889,19 @@ def pr_body(rec: dict, rep: dict | None) -> str:
                         f"each: {cause}.", "",
                     "| Declaration | Where | Label | Lean says |", "|---|---|---|---|"]
             out += [f"| `{i['name']}` | `{where(i)}` | `{i['label']}` | {code(i.get('lean') or '')} |" for i in left[:60]]
+            # What is still hidden behind them: modules that cannot be built yet, so their breaks show
+            # only after these are fixed (SPQR, 2026-12-10: 392 modules behind one linter copy).
+            waits = max([(i.get("waiting") or {}).get("modules_n", 0) for i in left] or [0])
+            audit = rep.get("audit") or {}
+            if waits or audit.get("complete") is False:
+                bits = [f"{plural(waits, 'module')} cannot be built until these are fixed"] if waits else []
+                if audit.get("not_compared_n"):
+                    bits.append(f"the gate could not compare {plural(audit['not_compared_n'], 'declaration')} there")
+                out += ["", f"**Not checked yet:** {'; '.join(bits) or 'part of the project could not be built'}. "
+                            "What else the update breaks there shows only after that, so this list may grow."]
+            for i in left:
+                if i["label"] == "upstream-copy" and (advice := copy_advice(i)):
+                    out += ["", f"`upstream-copy` `{i['name']}`: {advice}"]
             labels = sorted({i["label"] for i in left})
             out += ["", "Labels for this PR: " + ", ".join(f"`{x}`" for x in ["aeneas-update", *labels])]
             if "statement-must-change" in labels:

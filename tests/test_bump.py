@@ -215,6 +215,34 @@ def test_the_pr_body_says_exactly_what_is_left():
     assert "**Left for a human (3).**" in body and "Aeneas `ab34bd2…bdd300b` with Lean v4.35.0→v4.36.0" in body
     assert "Labels for this PR: `aeneas-update`, `blocked-on`, `proof-hard`, `statement-must-change`" in body
     assert "never edits a statement" in body and "$1.23" in body and "Aeneas now emits" in body
+    assert "Not checked yet" not in body and "upstream-copy" not in body
+
+
+def test_a_broken_upstream_copy_is_re_copied_and_what_waits_is_said():
+    """SPQR's bump to 0a8562f (run 48520845632, 2026-12-10): only the repo-local copy of Mathlib's
+    header linter broke, and 392 modules waited behind it, which the PR body did not say."""
+    pins = {"lean": ["leanprover/lean4:v4.35.0", "leanprover/lean4:v4.36.0"], "mathlib": ["56a0058", "fc4f59e"]}
+    linter = {"theorem": "Mathlib'.Linter.Style.header.headerLinter", "outcome": "statement-must-change",
+              "file": "HeaderLinter/Basic.lean", "line": 444, "errors": ["Application type mismatch: The argument"],
+              "definition": "def headerLinter : Linter := …", "protected": "build_config",
+              "copy_of": {"path": "HeaderLinter/", "upstream": "Mathlib's header linter", "package": "mathlib",
+                          "rev": "fc4f59e", "url": "https://example.org/Header.lean", "note": None},
+              "waiting": {"modules_n": 392, "modules": ["HeaderLinter", "Spqr"], "users_n": 1, "direct": [], "direct_n": 0}}
+    rep = {"verdict": "partially-accepted", "inputs": {"pin_changes": pins},
+           "repairs": [{"theorem": "Fips203.gammaPoly_natDegree", "outcome": "repaired"}],
+           "escalations": [linter], "audit": {"complete": False, "not_compared_n": 2327},
+           "totals": {"cost_usd": 0.17}}
+    assert [i["label"] for i in bump.left_items(rep)] == ["upstream-copy"]
+    assert bump.classify(record(), rep) == "toolchain change: a repo-local copy of upstream code needs re-copying"
+    body = bump.pr_body(record(), rep)
+    assert "**Not checked yet:** 392 modules cannot be built until these are fixed; the gate could not compare " \
+           "2327 declarations there." in body and "this list may grow" in body
+    assert "re-copy it from [the upstream file](https://example.org/Header.lean)" in body
+    assert "Labels for this PR: `aeneas-update`, `upstream-copy`" in body
+    assert "a human decides whether the new one says the same thing" not in body
+    # A copy among other statements keeps the statement guess.
+    both = rep | {"escalations": [linter, REPORT["escalations"][0]]}
+    assert bump.classify(record(), both).startswith("extraction output changed")
 
 
 # libsignal-verify's manifest after `lake update aeneas` to nightly-2026.12.08-0a8562f (2026-12-08):
