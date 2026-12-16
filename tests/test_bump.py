@@ -517,3 +517,16 @@ def test_sh_keeps_every_error_line_when_asked(tmp_path):
     r = bump.sh(script, tmp_path, tmp_path / "log.txt", errors=True)
     assert r["rc"] == 1 and r["errors"] == ["error: A.lean:1:1: one"] and "error: A.lean:1:1: one" not in r["tail"]
     assert "errors" not in bump.sh("true", tmp_path, tmp_path / "log.txt")
+
+
+def test_the_weekly_schedule_runs_with_the_agent_and_the_cap():
+    """A `schedule` event has no inputs, so anything read from `inputs.*` is empty: `inputs.agent`
+    alone would make every Monday run a no-model sweep with no model access and a blank cap. The
+    bump job gives the schedule the dispatch defaults, and model access follows AGENT, not inputs."""
+    wf = (Path(__file__).resolve().parent.parent / ".github/workflows/toolchain-bump.yml").read_text()
+    assert '- cron: "41 2 * * 1"' in wf
+    assert "AGENT: ${{ github.event_name == 'schedule' || inputs.agent }}" in wf
+    assert "PER_RUN_USD: ${{ inputs.per_run_usd || '30' }}" in wf
+    assert "inputs.agent &&" not in wf  # model access gated on env.AGENT, which covers the schedule
+    for v in ("FEDERATION_RULE_ID", "ORGANIZATION_ID", "WORKSPACE_ID", "SERVICE_ACCOUNT_ID"):
+        assert f"${{{{ env.AGENT == 'true' && vars.TOOLCHAIN_BUMP_ANTHROPIC_{v} || '' }}}}" in wf
