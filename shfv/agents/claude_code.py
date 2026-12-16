@@ -6,7 +6,10 @@ CLAUDE.md or auto-memory, no plugins, and no view of the outer git repository or
 identity. Authentication: by default Claude Code runs on whatever it is logged in with, and every
 ANTHROPIC_* variable is stripped. With an `api_key` (CI, §9.3) it gets that key only, and is told to
 scrub it from the commands it runs (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB), so builds the agent starts do
-not see it. The cost is computed from token counts (shfv/costs.py).
+not see it. With `wif` (keyless, shfv/wif.py; `keyless` below) it gets the federation IDs and the
+token file instead, never a key, and is denied reads in the token file's directory. GitHub's token-minting credential
+(ACTIONS_ID_TOKEN_REQUEST_*) never reaches it in any mode. The cost is computed from token counts
+(shfv/costs.py).
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ import time
 from pathlib import Path
 
 from .. import costs
+from ..wif import Keyless
 from .base import Attempt, Budget, Progress, RepairTask
 from .prompt import DIAGNOSIS_SCHEMA, GIVE_UP, build_prompt, validate_diagnosis
 
@@ -41,20 +45,30 @@ class ClaudeCode:
     name = "claude-code"
     harness, executable, login_hint = "Claude Code", "claude", "run `claude` once interactively"
     api_key_env = "ANTHROPIC_API_KEY"
+    # Keyless access (shfv/wif.py): Anthropic's Claude Console workload identity federation, which
+    # Claude Code reads from these variables. The workspace is optional for the exchange but scopes
+    # spend; the service account, if given, must be the rule's.
+    keyless = Keyless(audience="https://api.anthropic.com",
+                      required=("ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID"),
+                      optional=("ANTHROPIC_WORKSPACE_ID", "ANTHROPIC_SERVICE_ACCOUNT_ID"),
+                      file_var="ANTHROPIC_IDENTITY_TOKEN_FILE")
     capabilities = {"tool_calling": True, "mcp": True, "skills": True, "structured_output": True,
                     "lsp_tools": True, "turn_limit": True, "budget_usd": True}
     turns_unit = "API calls"  # a turn is one model API call (`num_turns`, `--max-turns`)
 
-    def __init__(self, model: str, lean_threads: int = 8, api_key: str | None = None):
+    def __init__(self, model: str, lean_threads: int = 8, api_key: str | None = None, wif: dict | None = None):
+        if api_key and wif:
+            raise ValueError("an API key silently wins over WIF in Claude Code: give one or the other")
         self.model = model
         self.lean_threads = lean_threads
         self.api_key = api_key
-        self.auth = "api-key" if api_key else "login"
+        self.wif = wif  # shfv/wif.py Wif.agent_env(): the federation IDs and the token file
+        self.auth = "api-key" if api_key else "wif" if wif else "login"
 
     def _env(self, workspace: Path, log_dir: Path) -> dict:
         gitcfg = log_dir / "bot.gitconfig"
         gitcfg.write_text("[user]\n\tname = self-healing-fv bot\n\temail = bot@localhost\n")
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_"))}
+        env = _clean_env()
         env.update({
             "LEAN_NUM_THREADS": str(self.lean_threads),
             "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
@@ -63,7 +77,17 @@ class ClaudeCode:
         })
         if self.api_key:
             env.update({self.api_key_env: self.api_key, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"})
+        elif self.wif:
+            env.update({**self.wif, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"})
         return env
+
+    def _denied(self) -> list[str]:
+        """The tool denylist, plus no reads or edits where the WIF token file lives (`//` marks an
+        absolute path in Claude Code's permission rules)."""
+        if not self.wif:
+            return DISALLOWED
+        d = str(Path(self.wif[self.keyless.file_var]).parent).lstrip("/")
+        return DISALLOWED + [f"Read(//{d}/**)", f"Edit(//{d}/**)"]
 
     def version(self) -> str | None:
         try:
@@ -83,7 +107,7 @@ class ClaudeCode:
         (log_dir / "prompt.md").write_text(prompt)
         cmd = ["claude", "-p", prompt, "--model", self.model, "--output-format", "stream-json", "--verbose",
                "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", str(mcp),
-               "--no-session-persistence", "--allowedTools", *ALLOWED, "--disallowedTools", *DISALLOWED]
+               "--no-session-persistence", "--allowedTools", *ALLOWED, "--disallowedTools", *self._denied()]
         if budget.turns is not None:
             cmd += ["--max-turns", str(budget.turns)]
         if budget.usd is not None:  # Claude Code's own cap, as a second line behind the pipeline's
@@ -146,7 +170,15 @@ class ClaudeCode:
             att.diagnosis = validate_diagnosis(result.get("structured_output"))
             att.final_message = (att.diagnosis or {}).get("summary") or (result.get("result") or "").strip()
             att.stop = STOPS.get(result.get("subtype"), "error")
-            if att.stop == "done":
+            if result.get("is_error") and att.stop == "done":
+                # An API error ends the session as "success" with the error as its text (e.g. a WIF
+                # rule that refuses the job: "API Error: Token exchange failed …"). Report it as one;
+                # with no model reply at all, as zero turns, which the pipeline treats as an
+                # infrastructure failure, not a reason to retry.
+                att.stop, att.error = "error", att.final_message[-2000:]
+                if not turns:
+                    att.turns = 0
+            elif att.stop == "done":
                 gave_up = att.diagnosis["outcome"] == "gave-up" if att.diagnosis else GIVE_UP in att.final_message
                 att.stop = "gave-up" if gave_up else "done"
         elif per_call:
@@ -165,6 +197,13 @@ class ClaudeCode:
             first = next((l.strip() for l in err.splitlines() if l.startswith("error:")), "")
             att.error = (first + "\n\n" + err[-2000:]).strip() if first else err[-2000:]
         return att
+
+
+def _clean_env() -> dict:
+    """This process's environment without model credentials, Claude Code settings, or GitHub's
+    token-minting credential; each mode then adds exactly what it needs."""
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_", "ACTIONS_ID_TOKEN_REQUEST_"))}
 
 
 def _terminate(proc: subprocess.Popen, grace: float = 10) -> None:

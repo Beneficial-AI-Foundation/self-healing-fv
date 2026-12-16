@@ -22,7 +22,7 @@ gh run download <run id> -R Beneficial-AI-Foundation/self-healing-fv     # fetch
 | Input | Default | Meaning |
 |---|---|---|
 | `case` | `dalek-lean-verify/e65b46d0` | `<repo>/<sha8>`, as in `data/replay/` |
-| `agent` | off | Off: the no-model sweep only (`--no-agent`), and the job never sees the key. On: the agent runs on the `ANTHROPIC_API_KEY` secret. |
+| `agent` | off | Off: the no-model sweep only (`--no-agent`), and the job never sees the key. On: the agent runs on the `ANTHROPIC_API_KEY` secret (a dispatched replay has no WIF inputs; callers can pass them, see "Keyless model access"). |
 | `model` | the target config's | e.g. `claude-sonnet-5-5` |
 | `per_run_usd` | `15` | Per-run cost cap (`--per-run-usd`), API-equivalent from token counts. Until the metering proxy exists (§9.5), it is Claude Code's own enforcement plus the pipeline's accounting, not a hard limit. |
 | `per_run_minutes` | `300` | Per-run deadline (`--per-run-minutes`), from the start of preparation |
@@ -39,7 +39,7 @@ Give the key its own spend limit with the provider (§9.3): that is the only lim
 
 ## Aeneas updates
 
-[`.github/workflows/toolchain-bump.yml`](../.github/workflows/toolchain-bump.yml) runs `shfv bump` (DESIGN.md §9.7, CLI.md "Bump Aeneas") for each target with a `[bump]` section. Manual dispatch only; the weekly cron and the publish job are parked. Inputs: `target` (empty: every one), `to` (a release tag), `agent`, `per_run_usd` (default 30) and `runner` (overrides every target's). Each target runs on its `[bump] runner`, else `ubuntu-latest` (never its `[live] runner`); `[bump] repair = false` stops the target after its build, while the libraries it requires are still repaired. The agent reads the `SHFV_ANTHROPIC_API_KEY` secret. Artifacts: `bump.json`, `pr-body.md`, `issue-comment.md`, the branch as `branch.bundle`, and the same under `deps/<library>/` for each library bumped first.
+[`.github/workflows/toolchain-bump.yml`](../.github/workflows/toolchain-bump.yml) runs `shfv bump` (DESIGN.md §9.7, CLI.md "Bump Aeneas") for each target with a `[bump]` section. Manual dispatch only; the weekly cron and the publish job are parked. Inputs: `target` (empty: every one), `to` (a release tag), `agent`, `per_run_usd` (default 30) and `runner` (overrides every target's). Each target runs on its `[bump] runner`, else `ubuntu-latest` (never its `[live] runner`); `[bump] repair = false` stops the target after its build, while the libraries it requires are still repaired. The agent uses keyless access when the `TOOLCHAIN_BUMP_ANTHROPIC_*` repository variables are set (see "Keyless model access"), else the `SHFV_ANTHROPIC_API_KEY` secret. Artifacts: `bump.json`, `pr-body.md`, `issue-comment.md`, the branch as `branch.bundle`, and the same under `deps/<library>/` for each library bumped first.
 
 The larger runner `self-healing-fv` stopped taking this repo's jobs after the repo went public (2026-11-02; a job queued on 2026-12-09 was never picked up), most likely because a runner group serves public repositories only if an org owner allows it in the group's settings (not confirmed: it needs an owner to look). Until then dalek bumps on the standard runner, without its own repair (dalek is not repairable yet). [Run 48481364507](https://github.com/Beneficial-AI-Foundation/self-healing-fv/actions/runs/48481364507) (2026-12-10): elliptic-curve bumped first with 3 of 3 repairs accepted ($0.67), then dalek extracted and built, 45 min in all. The public standard runner has 4 cores, 16 GB and 110 GB free on / after the cleanup step, more than the October dalek replays' peaks (80 GB, 11 GB), so dalek's repair likely fits there too.
 
@@ -143,6 +143,7 @@ permissions:
   pull-requests: write
   checks: read
   actions: read
+  id-token: write   # required since the keyless-access change, even with a key (see below)
 jobs:
   self-heal:
     # Only a failed (or timed-out) Lean build, or a passed extraction (it may finish after the Lean
@@ -165,6 +166,8 @@ jobs:
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
+
+To run without a stored key, pass the four `anthropic_*` inputs: "Keyless model access" below. The `id-token: write` line is needed either way once you pin a commit with keyless access: the repair job asks for it, and GitHub refuses to start a called job that asks for more than its caller grants. On its own it gives nothing: a GitHub token is worth something only to a federation rule that names your repo.
 
 `workflow_run` fires only from the workflow file on the default branch, so it acts once merged. A public repo can call only a public reusable workflow, so this repo must be public first; a private copy of a target in the org can call it now, if this repo's Settings → Actions → General → Access allows repositories in the organization, with a `SHFV_TOKEN` secret that can read this repo (for the checkouts).
 
@@ -244,9 +247,61 @@ The work folder is `/mnt/shfv/work` on runners with a larger `/mnt`, otherwise u
 - **Restore and save are cheap:** 5 s to restore and unpack 1.7 GB, 24 s to trim and save it.
 - **Less memory:** with the base and fixed builds restored, preparation ran at most 9 Lean processes at once instead of 18, and peak memory fell from 9.5 to 7.0 GB.
 
+## Keyless model access (WIF)
+
+Instead of an `ANTHROPIC_API_KEY` secret, a workflow can reach Claude with no stored key, through the Claude Console's Workload Identity Federation (WIF). The job proves which repo, branch and workflow it is with a GitHub OIDC token, and a federation rule you set up in the Console exchanges it for a short-lived Anthropic token in your workspace, under that workspace's spend limit. Nothing secret is stored: the rule's IDs are plain inputs. Keyless access is optional: without the inputs, the workflows use the key secret exactly as before. It is available for the `claude-code` adapter only (each adapter declares its own, `keyless` in `shfv/agents/`); an adapter without it, such as `codex`, runs on its key.
+
+**Setup (Console, once per caller).** In the Claude Console (Settings → Workload identity):
+
+1. A workspace with its own monthly spend limit, e.g. `<your-repo>-self-heal`.
+2. A service account in it, e.g. `<your-repo>-self-heal-bot`, with scope `workspace:developer`.
+3. A federation rule for that service account. Issuer `https://token.actions.githubusercontent.com`, audience `https://api.anthropic.com`, token lifetime 600 s. Match as tightly as you can; for a caller of `pr-repair.yml` on its default branch:
+
+   | Field | Value |
+   |---|---|
+   | Subject (`sub`) | `repo:<owner>@<owner id>/<repo>@<repo id>:ref:refs/heads/main` if your org uses immutable subjects; else `repo:<owner>/<repo>:ref:refs/heads/main` |
+   | Claims | `repository_id` = `<repo id>`, `ref` = `refs/heads/main` |
+   | Condition | `claims.event_name in ["workflow_run", "workflow_dispatch"] && claims.job_workflow_ref.startsWith("Beneficial-AI-Foundation/self-healing-fv/.github/workflows/replay.yml@")` |
+
+   `gh api repos/<owner>/<repo> --jq .id` gives the repo id. The model call happens in this repo's `replay.yml`, called by `pr-repair.yml`, so that is the `job_workflow_ref` your token carries. Each run logs the token's claims once (`wif: GitHub OIDC token claims: …`, never the token), and a refused exchange shows in the Console's history tab with the field that did not match.
+
+**Caller.** Grant `id-token: write` to the calling job (a called workflow can't get more than its caller grants) and pass the IDs:
+
+```yaml
+  self-heal:
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: read
+      actions: read
+      id-token: write
+    uses: Beneficial-AI-Foundation/self-healing-fv/.github/workflows/pr-repair.yml@<commit sha>
+    with:
+      target: <target>
+      pr: ...
+      anthropic_federation_rule_id: fdrl_...
+      anthropic_organization_id: <organization uuid>
+      anthropic_workspace_id: wrkspc_...
+      anthropic_service_account_id: svac_...   # optional; if given, must be the rule's
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # unused while the inputs above are set
+```
+
+**Which access a run uses** is your configuration, not the bot's judgment, and is fixed before anything runs. There is no probe call to the model.
+
+1. WIF inputs set → WIF only (`shfv repair --auth wif`). If the job has no `id-token: write`, or GitHub gives no token, the run stops at once; if the rule refuses the job, each theorem's first agent call fails at once, and the report lists it as an infrastructure failure with the exchange's error (e.g. which rule field did not match). It never falls back to the key, so a broken rule shows up instead of the key quietly paying.
+2. No WIF inputs → the key secret (`--auth api-key`).
+3. Neither → the run stops with an error. With `agent` off, no model access is used or needed.
+
+To go back from WIF to the key, remove the inputs (keep the secret until then, as a ready fallback).
+
+The scheduled Aeneas update (`toolchain-bump.yml`) does the same with repository variables `TOOLCHAIN_BUMP_ANTHROPIC_FEDERATION_RULE_ID`, `…_ORGANIZATION_ID`, `…_WORKSPACE_ID` and `…_SERVICE_ACCOUNT_ID`, else the `SHFV_ANTHROPIC_API_KEY` secret. Its rule matches this repo's `main`, `event_name` `schedule` or `workflow_dispatch`, and `workflow_ref` `Beneficial-AI-Foundation/self-healing-fv/.github/workflows/toolchain-bump.yml@refs/heads/main`.
+
+**How the token stays out of reach.** A GitHub token can be exchanged once, and lives about 5 minutes, so Claude Code (which reads the token file before each exchange) needs a fresh one every few minutes of a run of hours. `shfv repair` (or `shfv bump`, for every repair it runs) takes GitHub's token-minting credential (`ACTIONS_ID_TOKEN_REQUEST_*`) out of its environment first, so the target's builds, the gate and the agent never inherit it, and a thread rewrites a token file every 30 s in a private directory outside the workspace. The agent gets the IDs and the file's path, never a key (Claude Code lets a key silently win over WIF), and its Read and Edit tools are denied that directory. Not covered: a process of the same user can still read the credential from the bot's own process, as it could read a key today; the read sandbox of §9.3 is the fix for both. What a leaked token can do is bounded by its 10-minute life and the workspace's spend limit. The refresher is provider-neutral: an adapter declares the token audience and the variables its harness reads, so another harness with workload identity federation can be added in its adapter alone.
+
 ## Where secrets go
 
-The single `replay` job has a read-only token, and the checkout does not keep it on disk. The key reaches only the replay step, and only when `agent` is on. There, `shfv repair --auth api-key` takes it out of the pipeline's environment and hands it to Claude Code alone, so the replay builds and the gate never see it. Claude Code is also told to scrub it from the commands it runs (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`), which on Linux needs bubblewrap; the workflow installs it when `agent` is on. This is weaker than the V1 design, which holds the key in a metering proxy and runs candidate code in a container with no secrets and no network (§3.4, §9.3). For the pilot, the code built is BAIF's own public history.
+The single `replay` job has a read-only token, and the checkout does not keep it on disk. The key reaches only the replay step, and only when `agent` is on. There, `shfv repair --auth api-key` takes it out of the pipeline's environment and hands it to Claude Code alone, so the replay builds and the gate never see it. Claude Code is also told to scrub it from the commands it runs (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`), which on Linux needs bubblewrap; the workflow installs it when `agent` is on. This is weaker than the V1 design, which holds the key in a metering proxy and runs candidate code in a container with no secrets and no network (§3.4, §9.3). For the pilot, the code built is BAIF's own public history. Under keyless access (the section above), the same holds for the WIF variables, and the job's `id-token: write` is used only by `shfv repair` itself: the Doctor step, which may run the target's lakefile, unsets the token-minting credential first.
 
 ## Why this repo and not a fork
 

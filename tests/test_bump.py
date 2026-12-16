@@ -456,3 +456,27 @@ def test_a_library_bump_reads_as_its_own_row_and_pr():
     assert body.startswith("Automated Lean and Mathlib update by self-healing-fv, to what Aeneas")
     assert "| Mathlib (the require) | `v4.35.0` | `v4.36.0` |" in body and "Charon" not in body
     assert "**Repaired by the bot (3), accepted by the gate:**" in body
+
+
+def test_each_repair_gets_the_key_or_the_wif_file_never_both(tmp_path, monkeypatch):
+    """shfv bump decides model access once (shfv/wif.py); each `shfv repair` it runs gets either the
+    key (`--auth api-key`) or the WIF IDs and the token file this process keeps fresh (`--auth wif`)."""
+    calls = []
+    monkeypatch.setattr(bump, "sh", lambda args, cwd, log, env=None, timeout=0:
+                        calls.append((args, env)) or {"ok": True})
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    b = bare_bump(tmp_path)
+    b.target, b.threads, b.clone, b.base, b.log = "spqr", 4, tmp_path, "base", tmp_path / "log"
+    b.step = lambda name, r: r.get("ok")
+    b.record.update({"to": {"tag": "nightly-x"}, "bump_commit": "c" * 40})
+    wif_env = {"ANTHROPIC_FEDERATION_RULE_ID": "fdrl_x", "ANTHROPIC_ORGANIZATION_ID": "o",
+               "ANTHROPIC_IDENTITY_TOKEN_FILE": str(tmp_path / "jwt")}
+    b.repair(tmp_path / "w", tmp_path / "runs", None, [], {"auth": "wif", "env": wif_env})
+    b.repair(tmp_path / "w", tmp_path / "runs", None, [], {"auth": "api-key", "env": {"ANTHROPIC_API_KEY": "k"}})
+    b.repair(tmp_path / "w", tmp_path / "runs", None, ["--no-agent"], None)
+    (wa, we), (ka, ke), (na, ne) = calls
+    assert wa[-2:] == ["--auth", "wif"] and we["ANTHROPIC_IDENTITY_TOKEN_FILE"] == str(tmp_path / "jwt")
+    assert "ANTHROPIC_API_KEY" not in we
+    assert ka[-2:] == ["--auth", "api-key"] and ke["ANTHROPIC_API_KEY"] == "k"
+    assert "ANTHROPIC_FEDERATION_RULE_ID" not in ke
+    assert "--auth" not in na and "ANTHROPIC_API_KEY" not in ne

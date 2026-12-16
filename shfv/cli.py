@@ -26,13 +26,10 @@ import sys
 import tomllib
 from pathlib import Path
 
-from . import provenance
+from . import provenance, wif
 from . import report as report_mod
-from .agents.claude_code import ClaudeCode
-from .agents.codex_cli import CodexCLI
+from .agents import ADAPTERS
 from .pipeline import BOT_REPO, ROOT, WORK, Run, agent_budget, check_capabilities, fmt_s
-
-ADAPTERS = {"claude-code": ClaudeCode, "codex": CodexCLI}
 EXAMPLES = ROOT / "docs" / "examples" / "reports"
 
 
@@ -270,10 +267,14 @@ def main(argv: list[str] | None = None) -> int:
                    help="also gate the human fix as a reference candidate (default: on for escalations)")
     r.add_argument("--no-agent", action="store_true",
                    help="the no-model sweep only: theorems it does not repair are not attempted (no key needed)")
-    r.add_argument("--auth", choices=["login", "api-key"], default="login",
-                   help="agent authentication: the harness's own login (default), or the adapter's API key "
+    r.add_argument("--auth", choices=["login", "api-key", "wif", "auto"], default="login",
+                   help="agent authentication: the harness's own login (default); the adapter's API key "
                         "variable (ANTHROPIC_API_KEY for claude-code), which is then handed to the agent only, "
-                        "not to builds or the gate (CI, DESIGN.md §9.3)")
+                        "not to builds or the gate (CI, DESIGN.md §9.3); wif, keyless Workload Identity "
+                        "Federation from GitHub Actions (ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, "
+                        "optional ANTHROPIC_WORKSPACE_ID and ANTHROPIC_SERVICE_ACCOUNT_ID, and a job with "
+                        "id-token: write; claude-code only); or auto: wif when configured and working, else "
+                        "the API key")
     r.add_argument("--allow-unenforced-caps", action="store_true",
                    help="run an adapter that cannot enforce a configured turn or dollar cap (e.g. codex) instead of "
                         "refusing; the report records which caps were not enforced")
@@ -351,9 +352,10 @@ def main(argv: list[str] | None = None) -> int:
     bu.add_argument("--out", type=Path, help="where bump.json, pr-body.md and issue-comment.md go "
                     "(default: runs/bump/<target>-<UTC time>)")
     bu.add_argument("--no-agent", action="store_true", help="the repair's no-model sweep only")
-    bu.add_argument("--auth", choices=["login", "api-key"], default="login",
-                    help="the repair agent's authentication, as for repair; with api-key, ANTHROPIC_API_KEY is "
-                         "taken out of the environment first, so the target's scripts never see it")
+    bu.add_argument("--auth", choices=["login", "api-key", "wif", "auto"], default="login",
+                    help="the repair agent's authentication, as for repair; the key and the WIF settings are "
+                         "taken out of the environment first, so the target's scripts never see them, and "
+                         "under wif this process keeps the token file fresh for every repair it runs")
     bc = sub.add_parser("bump-comment", help="the tracking-issue comment for one scheduled run's bump.json files")
     bc.add_argument("records", type=Path, nargs="+")
     bc.add_argument("--when", help="the run's time, for the heading (default: now)")
@@ -424,13 +426,25 @@ def main(argv: list[str] | None = None) -> int:
     adapter = a.agent or cfg["agent"].get("adapter", "claude-code")
     if adapter not in ADAPTERS:
         ap.error(f"unknown adapter {adapter!r} (known: {', '.join(sorted(ADAPTERS))})")
-    # The key leaves this process's environment, so the builds and the gate (subprocesses) never see it.
-    key_env = ADAPTERS[adapter].api_key_env
-    api_key = os.environ.pop(key_env, None) if a.auth == "api-key" else None
+    # Model access is decided here, before anything runs (DESIGN.md §9.3). The key, the WIF settings and
+    # GitHub's token-minting credential leave this process's environment, so the builds and the gate
+    # (subprocesses) never see them; the agent alone gets the key or the WIF variables.
+    cls = ADAPTERS[adapter]
+    key_env = cls.api_key_env
+    api_key = os.environ.pop(key_env, None) if a.auth in ("api-key", "auto") else None
+    taken = wif.take_from_env(getattr(cls, "keyless", None))
     if a.auth == "api-key" and not api_key and not a.no_agent:
         ap.error(f"--auth api-key needs {key_env} in the environment (the {adapter} adapter's key)")
-    agent = ADAPTERS[adapter](model=model, lean_threads=cfg["lean"].get("lean_num_threads", 8),
-                              **({"api_key": api_key} if api_key else {}))
+    threads = cfg["lean"].get("lean_num_threads", 8)
+    access: dict = {"api_key": api_key} if api_key else {}
+    w = None
+    if a.auth in ("wif", "auto") and not a.no_agent:
+        try:
+            _, w, api_key = wif.resolve(a.auth, getattr(cls, "keyless", None), taken, api_key)
+        except wif.WifError as e:
+            ap.error(f"--auth {a.auth} ({adapter}): {e}")
+        access = {"wif": w.agent_env()} if w else {"api_key": api_key}
+    agent = cls(model=model, lean_threads=threads, **access)
     unenforced = check_capabilities(agent, cfg["agent"].get("tool_profile", "lsp"),
                                     None if a.no_agent else agent_budget(cfg["budget"], adapter),
                                     priced=model in cfg.get("prices", {}), allow_unenforced=a.allow_unenforced_caps)
@@ -444,7 +458,11 @@ def main(argv: list[str] | None = None) -> int:
     if (tool := provenance.tool_code()).get("dirty"):
         run.p.step(f"note: uncommitted changes in the tool ({', '.join(tool['dirty_files'][:3])}…); "
                    "the report will say so")
-    rep = run.execute()
+    try:
+        rep = run.execute()
+    finally:
+        if w:
+            w.stop()
     if a.audit_focus:
         rep["audit_focus"] = a.audit_focus
     j, m = report_mod.write(rep, run.out)

@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
+
+if TYPE_CHECKING:
+    from ..wif import Keyless
 
 
 @dataclass
@@ -82,6 +85,10 @@ class AgentAdapter(Protocol):
     # The pipeline takes it out of its own environment and passes it as `api_key`; the adapter keeps
     # it out of the commands its agent runs. V1 passes a metering-proxy token instead (§3.4, §9.3).
     api_key_env: str
+    # Keyless access from GitHub Actions under `--auth wif` (shfv/wif.py `Keyless`), or None if the
+    # harness has none: then it runs on its login or its API key only. An adapter with one takes a
+    # `wif` dict (the IDs and the token file's variable) instead of `api_key`, never both.
+    keyless: Keyless | None
 
     def version(self) -> str | None:
         """The harness's own version, for provenance."""
