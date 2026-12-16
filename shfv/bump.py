@@ -21,6 +21,7 @@ The target config's [bump] section says where the pin is and which commands inst
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
@@ -31,6 +32,7 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import wif
 from .brief import code, human_items, names_list, plural, where
 from .report import copy_advice
 
@@ -45,7 +47,6 @@ TAG_RE = re.compile(r"^nightly-(\d{4})\.(\d{2})\.(\d{2})-([0-9a-f]{7,40})$")
 # published branch is pushed by the GitHub App, whose bot user then authors the PR.
 IDENTITY = ["-c", "user.name=self-healing-fv bot", "-c", "user.email=bot@localhost"]
 TOKEN_VARS = ("GITHUB_TOKEN", "GH_TOKEN")
-KEY_VAR = "ANTHROPIC_API_KEY"  # the claude-code adapter's (shfv/agents/claude_code.py)
 # A missing system tool, not an Aeneas change (first seen: SPQR's build.rs needs protoc, 2026-12-04).
 # Matched in the failed step's log tail; it makes the outcome setup-failed, so it is never reported
 # to Aeneas as a regression. The real test is the extraction at the old pin passing on the same machine.
@@ -588,9 +589,11 @@ class Bump:
         return True
 
     def repair(self, work: Path, runs: Path, per_run_usd: float | None, extra: list[str],
-               api_key: str | None = None) -> dict | None:
+               access: dict | None = None) -> dict | None:
         """`shfv repair` on base → bump commit, with a copy of the target config at this run's thread count.
-        With `api_key`, the repair runs with `--auth api-key` and is the only step that sees the key."""
+        With `access` {"auth": "api-key" or "wif", "env": …}, the repair runs with that `--auth` and is
+        the only step that gets `env`: the adapter's key, or its WIF variables (the token file this
+        process keeps fresh), never the credential that mints GitHub tokens."""
         cfg_text = (ROOT / "targets" / f"{self.target}.toml").read_text()
         cfg_text = re.sub(r"(?m)^lean_num_threads\s*=.*$", f"lean_num_threads = {self.threads}", cfg_text)
         cfg_copy = self.out / f"{self.target}.toml"
@@ -603,9 +606,9 @@ class Bump:
         if per_run_usd is not None:
             args += ["--per-run-usd", str(per_run_usd)]
         env = self.env()
-        if api_key:
-            args += ["--auth", "api-key"]
-            env[KEY_VAR] = api_key
+        if access:
+            args += ["--auth", access["auth"]]
+            env.update(access["env"])
         r = sh(args, ROOT, self.log, env, timeout=6 * 3600)
         case = f"{self.target}-live-{self.record['bump_commit'][:8]}"
         report = runs / case / "latest" / "report.json"
@@ -934,17 +937,34 @@ def main(target: str, clone: Path, base: str, to: str | None, work: Path, out: P
     for k in TOKEN_VARS:
         token = os.environ.pop(k, None) or token
     api = github_api(token)
-    # Likewise the model key: the target's install and extract scripts never see it (§9.3).
-    api_key = os.environ.pop(KEY_VAR, None)
+    # Likewise the model key, the WIF settings and GitHub's token-minting credential: the target's
+    # install and extract scripts never see them (§9.3, shfv/wif.py). Which key and which WIF
+    # variables are the target's adapter's; the libraries bumped first are repaired with the same access.
+    from .agents import ADAPTERS
+    with open(ROOT / "targets" / f"{target}.toml", "rb") as f:
+        adapter = tomllib.load(f).get("agent", {}).get("adapter", "claude-code")
+    cls = ADAPTERS[adapter]
+    api_key = os.environ.pop(cls.api_key_env, None)
+    taken = wif.take_from_env(getattr(cls, "keyless", None))
     if auth == "api-key" and not api_key and not check:
-        raise SystemExit(f"--auth api-key needs {KEY_VAR} in the environment")
+        raise SystemExit(f"--auth api-key needs {cls.api_key_env} in the environment (the {adapter} adapter's key)")
     b = Bump(target, clone.expanduser(), base, work.expanduser(), out.expanduser(), lean_threads)
     facts = b.detect(api, to)
     if facts is None or check:
         print(json.dumps({k: b.record.get(k) for k in ("from", "to", "range")}, indent=1))
         return 0
     b.api = api
-    key = api_key if auth == "api-key" else None
+    # The repairs' model access, decided once for the run: the key, or WIF with this process keeping
+    # the token file fresh for every repair below (each `shfv repair` gets the file, not the credential).
+    access = {"auth": "api-key", "env": {cls.api_key_env: api_key}} if auth == "api-key" else None
+    if auth in ("wif", "auto") and "--no-agent" not in repair_args:
+        try:
+            mode, w, k = wif.resolve(auth, getattr(cls, "keyless", None), taken, api_key)
+        except wif.WifError as e:
+            raise SystemExit(f"--auth {auth} ({adapter}): {e}")
+        if w:
+            atexit.register(w.stop)
+        access = {"auth": mode, "env": w.agent_env() if w else {cls.api_key_env: k}}
     rows = []
     # BAIF libraries this target requires go first, each bumped and repaired in its own clone
     # (`[[bump.dependencies]]` with `target`); the target then requires the library's local commit.
@@ -955,7 +975,7 @@ def main(target: str, clone: Path, base: str, to: str | None, work: Path, out: P
             lib = library(d["target"], b.work, b.out / "deps" / d["target"], lean_threads)
             lib_rep = None
             if lib.bump_library(facts) and lib.record.get("outcome") == "broken":
-                lib_rep = lib.repair(work.expanduser(), lib.out / "runs", per_run_usd, repair_args, key)
+                lib_rep = lib.repair(work.expanduser(), lib.out / "runs", per_run_usd, repair_args, access)
             (lib.out / "pr-body.md").write_text(pr_body(lib.record, lib_rep) + "\n")
             lib.record["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             lib.save()
@@ -963,7 +983,7 @@ def main(target: str, clone: Path, base: str, to: str | None, work: Path, out: P
             rows.append((lib.record, lib_rep, None))
     rep = None
     if b.bump(facts) and b.record.get("outcome") == "broken" and not no_repair:
-        rep = b.repair(work.expanduser(), out.expanduser() / "runs", per_run_usd, repair_args, key)
+        rep = b.repair(work.expanduser(), out.expanduser() / "runs", per_run_usd, repair_args, access)
     (b.out / "pr-body.md").write_text(pr_body(b.record, rep) + "\n")
     when = b.record["started_at"][:16].replace("T", " ") + " UTC"
     (b.out / "issue-comment.md").write_text(issue_comment([*rows, (b.record, rep, None)], when) + "\n")

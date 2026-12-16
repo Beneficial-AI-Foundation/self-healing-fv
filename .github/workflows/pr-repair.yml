@@ -18,6 +18,13 @@ on:
       agent: {type: boolean, default: true}
       per_run_usd: {type: string, default: "15"}
       per_run_minutes: {type: string, default: "120"}
+      # Keyless model access (WIF, docs/ACTIONS.md "Keyless model access"): your Claude Console federation
+      # rule. Not secrets. Also grant `id-token: write` to the calling job. Set: the run uses WIF only,
+      # and fails if the rule refuses it. Empty: the ANTHROPIC_API_KEY secret, as before.
+      anthropic_federation_rule_id: {type: string, default: ""}
+      anthropic_organization_id: {type: string, default: ""}
+      anthropic_workspace_id: {type: string, default: ""}
+      anthropic_service_account_id: {type: string, default: ""}
     secrets:
       ANTHROPIC_API_KEY: {required: false}
       SHFV_TOKEN: {required: false, description: "Read access to self-healing-fv, while it is private"}
@@ -93,6 +100,7 @@ jobs:
     if: needs.select.outputs.count == '1'
     permissions:
       contents: read
+      id-token: write  # keyless model access (WIF); only if the caller grants it
     uses: ./.github/workflows/replay.yml
     with:
       target: ${{ inputs.target }}
@@ -109,6 +117,10 @@ jobs:
       per_run_minutes: ${{ inputs.per_run_minutes }}
       record: reports
       save_store: false  # the target's cache is its own (10 GB), and its Lean CI uses it
+      anthropic_federation_rule_id: ${{ inputs.anthropic_federation_rule_id }}
+      anthropic_organization_id: ${{ inputs.anthropic_organization_id }}
+      anthropic_workspace_id: ${{ inputs.anthropic_workspace_id }}
+      anthropic_service_account_id: ${{ inputs.anthropic_service_account_id }}
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       SHFV_TOKEN: ${{ secrets.SHFV_TOKEN }}

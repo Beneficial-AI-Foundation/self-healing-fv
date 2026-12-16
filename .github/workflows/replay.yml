@@ -55,6 +55,12 @@ on:
       record: {type: string, default: full, description: "full: the whole run record; reports: report.json, report.md and the patch, no prompts or transcripts (for a public target's artifacts)"}
       save_store: {type: boolean, default: true, description: "Save the replay store cache (off in a target repo: its cache is the target's own)"}
       upload_transcripts: {type: boolean, default: false, description: "With record: full, also upload the agent's raw transcripts"}
+      # Keyless model access (WIF, docs/ACTIONS.md "Keyless model access"): the caller's federation rule.
+      # Not secrets. Empty: the ANTHROPIC_API_KEY secret, as before.
+      anthropic_federation_rule_id: {type: string, default: ""}
+      anthropic_organization_id: {type: string, default: ""}
+      anthropic_workspace_id: {type: string, default: ""}
+      anthropic_service_account_id: {type: string, default: ""}
     secrets:
       ANTHROPIC_API_KEY: {required: false}
       SHFV_TOKEN: {required: false, description: "Read access to this repo, for a caller while it is private"}
@@ -72,6 +78,12 @@ jobs:
     runs-on: ${{ inputs.runner }}
     # Below the 6 h job cap (§9.4), so a slow run still uploads its record.
     timeout-minutes: 345
+    # id-token: write is for keyless model access (WIF, shfv/wif.py); a caller grants it or not (a job
+    # can only keep or reduce its caller's permissions). shfv repair takes the credential that mints
+    # GitHub tokens out of its environment before running anything, and keeps only a token file.
+    permissions:
+      contents: read
+      id-token: write
     env:
       CASE: ${{ inputs.case }}
       # Live input (workflow_call); empty on a dispatched replay. Passed as variables, never pasted
@@ -263,6 +275,8 @@ jobs:
           NAME: ${{ steps.clone.outputs.repo }}
           CLONE: ${{ steps.clone.outputs.clone }}
         run: |
+          # Doctor may run the target's lakefile: it never gets the credential that mints GitHub tokens.
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           uv sync --quiet
           uv run shfv doctor --config "targets/$NAME.toml" --repo "$CLONE" --runs "$SHFV_RUNS"
 
@@ -275,7 +289,13 @@ jobs:
       - name: Replay
         id: replay
         env:
-          # The key reaches this step only when the agent is on; shfv hands it to the agent alone.
+          # Keyless first (WIF): the caller's rule IDs, empty on a dispatched replay.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ inputs.agent && inputs.anthropic_federation_rule_id || '' }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ inputs.agent && inputs.anthropic_organization_id || '' }}
+          ANTHROPIC_WORKSPACE_ID: ${{ inputs.agent && inputs.anthropic_workspace_id || '' }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.agent && inputs.anthropic_service_account_id || '' }}
+          # The key reaches this step only when the agent is on; shfv hands it to the agent alone,
+          # and only when no WIF inputs are set.
           ANTHROPIC_API_KEY: ${{ inputs.agent && secrets.ANTHROPIC_API_KEY || '' }}
         run: |
           if [ -n "$TARGET" ]; then
@@ -287,8 +307,10 @@ jobs:
             args=(--case "$CASE")
           fi
           args+=(--per-run-usd "$PER_RUN_USD" --per-run-minutes "$PER_RUN_MINUTES" --label actions --runs "$SHFV_RUNS")
-          if [ "$AGENT" = "true" ]; then
-            [ -n "$ANTHROPIC_API_KEY" ] || { echo "::error::agent is on but the ANTHROPIC_API_KEY secret is not set"; exit 1; }
+          if [ "$AGENT" = "true" ] && [ -n "$ANTHROPIC_FEDERATION_RULE_ID" ] && [ -n "$ANTHROPIC_ORGANIZATION_ID" ]; then
+            args+=(--auth wif)  # WIF only: a rule that refuses the job fails the run, it never falls back to the key
+          elif [ "$AGENT" = "true" ]; then
+            [ -n "$ANTHROPIC_API_KEY" ] || { echo "::error::agent is on but there is no model access: no WIF inputs and no ANTHROPIC_API_KEY secret"; exit 1; }
             args+=(--auth api-key)
           else
             unset ANTHROPIC_API_KEY

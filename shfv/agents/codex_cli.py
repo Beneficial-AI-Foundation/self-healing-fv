@@ -39,6 +39,7 @@ class CodexCLI:
     name = "codex"
     harness, executable, login_hint = "Codex CLI", "codex", "run `codex login`"
     api_key_env = "CODEX_API_KEY"
+    keyless = None  # no workload identity federation: login or CODEX_API_KEY only
     capabilities = {"tool_calling": True, "mcp": True, "skills": False,
                     "structured_output": True, "lsp_tools": True,
                     "turn_limit": False, "budget_usd": False}
@@ -63,7 +64,7 @@ class CodexCLI:
         gitcfg = log_dir / "bot.gitconfig"
         gitcfg.write_text("[user]\n\tname = self-healing-fv bot\n\temail = bot@localhost\n")
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("CODEX_", "OPENAI_", "CLAUDE_", "ANTHROPIC_"))
+               if not k.startswith(("CODEX_", "OPENAI_", "CLAUDE_", "ANTHROPIC_", "ACTIONS_ID_TOKEN_REQUEST_"))
                or k == "CODEX_HOME"}
         if self.api_key is not None:
             # CI uses an empty Codex home: no saved auth, global instructions or personal state.

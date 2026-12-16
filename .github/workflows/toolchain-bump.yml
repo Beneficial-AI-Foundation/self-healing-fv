@@ -20,7 +20,7 @@ on:
         required: false
         default: ""
       agent:
-        description: "Run the repair agent (uses the SHFV_ANTHROPIC_API_KEY secret). Off: the no-model sweep only"
+        description: "Run the repair agent (keyless WIF if set up, else the SHFV_ANTHROPIC_API_KEY secret). Off: the no-model sweep only"
         type: boolean
         default: true
       per_run_usd:
@@ -95,6 +95,11 @@ jobs:
       fail-fast: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 345  # below the 6 h job cap (§9.4)
+    # id-token: write is for keyless model access (WIF, shfv/wif.py): shfv bump takes the credential that
+    # mints GitHub tokens out of its environment before running anything, and keeps only a token file.
+    permissions:
+      contents: read
+      id-token: write
     env:
       TARGET: ${{ matrix.target }}
       TO: ${{ matrix.to }}
@@ -136,16 +141,27 @@ jobs:
       - name: Bump, extract, build, repair
         env:
           GITHUB_TOKEN: ${{ github.token }}  # read releases; shfv bump drops it before running anything
-          # The bot's own key (the self-healing-fv Console workspace, its own spend limit), the
-          # secret the targets' callers pass too; the adapter reads it as ANTHROPIC_API_KEY.
+          # Keyless first (WIF, docs/ACTIONS.md "Keyless model access"): the federation rule's IDs as
+          # repository variables (not secrets). Empty: the key below.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ inputs.agent && vars.TOOLCHAIN_BUMP_ANTHROPIC_FEDERATION_RULE_ID || '' }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ inputs.agent && vars.TOOLCHAIN_BUMP_ANTHROPIC_ORGANIZATION_ID || '' }}
+          ANTHROPIC_WORKSPACE_ID: ${{ inputs.agent && vars.TOOLCHAIN_BUMP_ANTHROPIC_WORKSPACE_ID || '' }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.agent && vars.TOOLCHAIN_BUMP_ANTHROPIC_SERVICE_ACCOUNT_ID || '' }}
+          # The key, used only while the variables above are not set; the adapter reads it as
+          # ANTHROPIC_API_KEY. To go back from WIF to the key, delete the variables.
           ANTHROPIC_API_KEY: ${{ inputs.agent && secrets.SHFV_ANTHROPIC_API_KEY || '' }}
         run: |
-          if [ "$AGENT" = "true" ] && [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "::error::agent is on but the SHFV_ANTHROPIC_API_KEY secret is not set"; exit 1
+          wif=false
+          if [ -n "$ANTHROPIC_FEDERATION_RULE_ID" ] && [ -n "$ANTHROPIC_ORGANIZATION_ID" ]; then wif=true; fi
+          if [ "$AGENT" = "true" ] && [ "$wif" = false ] && [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::agent is on but there is no model access: set the TOOLCHAIN_BUMP_ANTHROPIC_* variables (WIF) or the SHFV_ANTHROPIC_API_KEY secret"; exit 1
           fi
           args=(--target "$TARGET" --repo "$RUNNER_TEMP/target" --to "$TO" --per-run-usd "$PER_RUN_USD"
                 --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/out")
-          if [ "$AGENT" = "true" ]; then args+=(--auth api-key); else args+=(--no-agent); fi
+          # WIF when configured (an error if the rule refuses the job, never a fall back), else the key.
+          if [ "$AGENT" != "true" ]; then args+=(--no-agent)
+          elif [ "$wif" = true ]; then args+=(--auth wif)
+          else args+=(--auth api-key); fi
           # Stops the target after its build; its libraries are still repaired (shfv bump --no-repair).
           if [ "$REPAIR" = "false" ]; then args+=(--no-repair); fi
           uv run shfv bump "${args[@]}"

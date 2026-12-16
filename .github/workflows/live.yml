@@ -89,6 +89,11 @@ jobs:
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
       max-parallel: 1  # one live run at a time (runner minutes, model spend)
       fail-fast: false
+    # replay.yml's job asks for id-token: write (keyless model access); a called job cannot get more
+    # than its caller grants, so the call grants it. Unused here until live runs pass WIF inputs.
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/replay.yml
     with:
       target: ${{ matrix.target }}
