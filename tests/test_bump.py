@@ -229,6 +229,7 @@ def test_a_broken_upstream_copy_is_re_copied_and_what_waits_is_said():
                           "rev": "fc4f59e", "url": "https://example.org/Header.lean", "note": None},
               "waiting": {"modules_n": 392, "modules": ["HeaderLinter", "Spqr"], "users_n": 1, "direct": [], "direct_n": 0}}
     rep = {"verdict": "partially-accepted", "inputs": {"pin_changes": pins},
+           "broken": {"proofs": ["Fips203.gammaPoly_natDegree"], "statements": [linter["theorem"]]},
            "repairs": [{"theorem": "Fips203.gammaPoly_natDegree", "outcome": "repaired"}],
            "escalations": [linter], "audit": {"complete": False, "not_compared_n": 2327},
            "totals": {"cost_usd": 0.17}}
@@ -240,6 +241,10 @@ def test_a_broken_upstream_copy_is_re_copied_and_what_waits_is_said():
     assert "re-copy it from [the upstream file](https://example.org/Header.lean)" in body
     assert "Labels for this PR: `aeneas-update`, `upstream-copy`" in body
     assert "a human decides whether the new one says the same thing" not in body
+    # The whole path, the definition counted as one, and the Mathlib move in the cause (rerun, 2026-12-10).
+    assert "| `HeaderLinter/Basic.lean:444` | `upstream-copy` |" in body
+    assert "with Lean v4.35.0→v4.36.0 and Mathlib `56a0058`→`fc4f59e`." in body
+    assert bump.cell(record(), rep)["broken_detail"] == "1 proof, 0 statements, 1 definition"
     # A copy among other statements keeps the statement guess.
     both = rep | {"escalations": [linter, REPORT["escalations"][0]]}
     assert bump.classify(record(), both).startswith("extraction output changed")

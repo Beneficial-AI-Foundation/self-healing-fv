@@ -192,11 +192,13 @@ jobs:
             ${{ runner.temp }}/out/repair.patch
             ${{ runner.temp }}/out/branch.bundle
             ${{ runner.temp }}/out/runs/*/latest/report.md
+            ${{ runner.temp }}/out/runs/*/latest/report.json
             ${{ runner.temp }}/out/deps/*/bump.json
             ${{ runner.temp }}/out/deps/*/pr-body.md
             ${{ runner.temp }}/out/deps/*/repair.patch
             ${{ runner.temp }}/out/deps/*/branch.bundle
             ${{ runner.temp }}/out/deps/*/runs/*/latest/report.md
+            ${{ runner.temp }}/out/deps/*/runs/*/latest/report.json
           if-no-files-found: ignore
 
   # Not built: needs a GitHub App installed on each target (contents and pull-requests write) and on

@@ -722,6 +722,10 @@ def cell(rec: dict, rep: dict | None) -> dict:
         extraction = f"✅ ok ({plural(n, 'generated file')} changed)"
     broken = (rep or {}).get("broken") or {}
     n_proofs, n_stmts = len(broken.get("proofs", [])), len(broken.get("statements", []))
+    stmt_names = {x if isinstance(x, str) else (x or {}).get("name") for x in broken.get("statements", [])}
+    n_defs = sum(1 for e in (rep or {}).get("escalations", []) if e.get("definition") and e["theorem"] in stmt_names)
+    detail = [plural(n_proofs, "proof"), plural(n_stmts - n_defs, "statement")] + \
+        ([plural(n_defs, "definition")] if n_defs else [])
     fixed = [e for e in (rep or {}).get("repairs", []) if e.get("outcome") == "repaired"]
     left = left_items(rep)
     labels: dict[str, int] = {}
@@ -731,7 +735,7 @@ def cell(rec: dict, rep: dict | None) -> dict:
             "commits": (rec.get("range") or {}).get("total"), "range_url": (rec.get("range") or {}).get("url"),
             "lean": (frm.get("lean"), to.get("lean")), "extraction": extraction,
             "broken": n_proofs + n_stmts if rep else (0 if rec.get("outcome") == "built" else None),
-            "broken_detail": (f"{plural(n_proofs, 'proof')}, {plural(n_stmts, 'statement')}" if rep else ""),
+            "broken_detail": ", ".join(detail) if rep else "",
             "repaired": len(fixed), "left": labels, "class": classify(rec, rep),
             "cost": ((rep or {}).get("totals") or {}).get("cost_usd")}
 
@@ -886,12 +890,18 @@ def pr_body(rec: dict, rep: dict | None) -> str:
         left = left_items(rep)
         if left:
             cause = f"Aeneas `{short_tag(frm.get('tag'))}…{short_tag(to.get('tag'))}`"
+            moved = []
             if "lean" in pins:
-                cause += " with Lean " + "→".join((x or "none").split(":")[-1] for x in pins["lean"])
+                moved.append("Lean " + "→".join((x or "none").split(":")[-1] for x in pins["lean"]))
+            if "mathlib" in pins:
+                moved.append("Mathlib " + "→".join(f"`{(x or 'none')[:7]}`" for x in pins["mathlib"]))
+            if moved:
+                cause += " with " + " and ".join(moved)
             out += ["", f"**Left for a human ({len(left)}).** CI stays red until these are fixed. Upstream cause for "
                         f"each: {cause}.", "",
                     "| Declaration | Where | Label | Lean says |", "|---|---|---|---|"]
-            out += [f"| `{i['name']}` | `{where(i)}` | `{i['label']}` | {code(i.get('lean') or '')} |" for i in left[:60]]
+            out += [f"| `{i['name']}` | `{i.get('file') or '?'}{':' + str(i['line']) if i.get('line') else ''}` | "
+                    f"`{i['label']}` | {code(i.get('lean') or '')} |" for i in left[:60]]
             # What is still hidden behind them: modules that cannot be built yet, so their breaks show
             # only after these are fixed (SPQR, 2026-12-10: 392 modules behind one linter copy).
             waits = max([(i.get("waiting") or {}).get("modules_n", 0) for i in left] or [0])
