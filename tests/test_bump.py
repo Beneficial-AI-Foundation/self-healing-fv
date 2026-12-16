@@ -485,3 +485,35 @@ def test_each_repair_gets_the_key_or_the_wif_file_never_both(tmp_path, monkeypat
     assert ka[-2:] == ["--auth", "api-key"] and ke["ANTHROPIC_API_KEY"] == "k"
     assert "ANTHROPIC_FEDERATION_RULE_ID" not in ke
     assert "--auth" not in na and "ANTHROPIC_API_KEY" not in ne
+
+
+def test_a_build_without_repair_still_names_what_broke():
+    """dalek's bump to ab0f217 (run 49739351058, 2026-12-16): [bump] repair = false, so no report
+    named the failed modules; they were only in the build step's log tail."""
+    tail = ["✔ [7784/7849] Built Proofs.Ristretto.OptionalMultiscalarMul (9.0s)",
+            "✖ [7786/7849] Building Proofs.Edwards.DecompressRfc8032 (8.2s)",
+            "error: Proofs/Edwards/DecompressRfc8032.lean:97:11: Unknown identifier "
+            "`«CoreOpsFunctionFnOnceTupleShared0EdwardsPoint64bit-tablesBool».call_once`",
+            f"error: {Path.home()}/x/Proofs/Field/InvertBatchAlloc.lean:3:1: Could not unify",
+            "Some required targets logged failures:", "- Proofs.Field.InvertBatchAlloc",
+            "- Proofs.Scalar.InvertBatchAlloc", "- Proofs.Edwards.DecompressRfc8032", "error: build failed", "EXIT=1"]
+    rec = record("broken") | {"build": {"ok": False, "seconds": 1094}}
+    rec["steps"] = rec["steps"] + [{"step": "build", "ok": True, "rc": 0, "seconds": 1094, "tail": tail}]
+    assert bump.build_failures(rec)["modules"] == ["Proofs.Field.InvertBatchAlloc", "Proofs.Scalar.InvertBatchAlloc",
+                                                   "Proofs.Edwards.DecompressRfc8032"]
+    body = bump.pr_body(rec, None)
+    assert "Lake reports 3 modules failed: `Proofs.Field.InvertBatchAlloc`" in body
+    assert "First errors (2 of 2):" in body and "Shared0EdwardsPoint64bit-tablesBool" in body
+    assert str(Path.home()) not in body and "~/x/Proofs/Field/InvertBatchAlloc.lean" in body
+    assert "| 3 modules failed, not repaired |" in bump.issue_comment([(rec, None, None)], "t")
+    assert bump.build_failures(record("built") | {"build": {"ok": True}}) is None
+    # The build step keeps every error line, so errors that scrolled out of the tail still show.
+    rec["steps"][-1]["errors"] = ["error: A.lean:1:1: early", "error: B.lean:2:2: late"]
+    assert bump.build_failures(rec)["errors"] == ["A.lean:1:1: early", "B.lean:2:2: late"]
+
+
+def test_sh_keeps_every_error_line_when_asked(tmp_path):
+    script = "echo 'error: A.lean:1:1: one'; for i in $(seq 60); do echo noise; done; echo 'error: build failed'; exit 1"
+    r = bump.sh(script, tmp_path, tmp_path / "log.txt", errors=True)
+    assert r["rc"] == 1 and r["errors"] == ["error: A.lean:1:1: one"] and "error: A.lean:1:1: one" not in r["tail"]
+    assert "errors" not in bump.sh("true", tmp_path, tmp_path / "log.txt")

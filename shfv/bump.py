@@ -53,6 +53,7 @@ TOKEN_VARS = ("GITHUB_TOKEN", "GH_TOKEN")
 ENV_ERROR = re.compile(r"Could not find `[^`]+`|command not found: \S+|\S+: command not found|"
                        r"Missing dependencies: .*")
 LOG_TAIL = 40
+MAX_ERRORS = 50
 MAX_FILE_BYTES = 10 * 2**20  # SPQR's largest generated files (Funs.lean, translation.json) are under 1 MB
 LEFT_LABEL = {"statement-must-change": "statement-must-change", "extraction-setup": "extraction-setup",
               "blocked-on": "blocked-on", "added-by-pr": "added-by-pr", "example-fails": "example-fails"}
@@ -280,8 +281,11 @@ def compare(api, old: str, new: str) -> dict:
 
 # ---------------------------------------------------------------- running steps
 
-def sh(args: list[str] | str, cwd: Path, log: Path, env: dict | None = None, timeout: int = 7200) -> dict:
-    """Run one step, appending its output to `log`; its exit status, time and log tail as a dict."""
+def sh(args: list[str] | str, cwd: Path, log: Path, env: dict | None = None, timeout: int = 7200,
+       errors: bool = False) -> dict:
+    """Run one step, appending its output to `log`; its exit status, time and log tail as a dict.
+    `errors`: also every `error: ` line of the step's output (up to MAX_ERRORS), for a build whose
+    first errors scroll out of the tail (dalek's InvertBatchAlloc, 2026-12-16)."""
     t0 = time.time()
     with open(log, "a") as fh:
         fh.write(f"\n$ {args if isinstance(args, str) else ' '.join(args)}  (in {cwd})\n")
@@ -296,9 +300,12 @@ def sh(args: list[str] | str, cwd: Path, log: Path, env: dict | None = None, tim
         fh.write(f"EXIT={rc}\n")
     with open(log) as fh:
         fh.seek(start)
-        tail = fh.read().splitlines()[-LOG_TAIL:]
-    return {"cmd": args if isinstance(args, str) else " ".join(args), "rc": rc,
-            "seconds": round(time.time() - t0), "tail": tail}
+        lines = fh.read().splitlines()
+    out = {"cmd": args if isinstance(args, str) else " ".join(args), "rc": rc,
+           "seconds": round(time.time() - t0), "tail": lines[-LOG_TAIL:]}
+    if errors:
+        out["errors"] = [ln for ln in lines if ln.startswith("error: ") and ln != "error: build failed"][:MAX_ERRORS]
+    return out
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -446,7 +453,7 @@ class Bump:
         self.record["bump_commit"] = git(tree, "rev-parse", "HEAD")
         self.step("cache", sh(["lake", "exe", "cache", "get"], proj, self.log, env))  # best effort
         targets = self.cfg["lean"].get("build_targets", [])
-        r = sh(["lake", "build", *targets], proj, self.log, env)
+        r = sh(["lake", "build", *targets], proj, self.log, env, errors=True)
         self.record["build"] = {"ok": r["rc"] == 0, "seconds": r["seconds"]}
         self.step("build", {**r, "build_rc": r["rc"], "rc": 0})  # a failed build is what the repair step is for
         self.record["outcome"] = "built" if r["rc"] == 0 else "broken"
@@ -552,7 +559,7 @@ class Bump:
             return False
         self.record["bump_commit"] = git(tree, "rev-parse", "HEAD")
         self.step("cache", sh(["lake", "exe", "cache", "get"], proj, self.log, env))
-        r = sh(["lake", "build", *self.cfg["lean"].get("build_targets", [])], proj, self.log, env)
+        r = sh(["lake", "build", *self.cfg["lean"].get("build_targets", [])], proj, self.log, env, errors=True)
         self.record["build"] = {"ok": r["rc"] == 0, "seconds": r["seconds"]}
         self.step("build", {**r, "build_rc": r["rc"], "rc": 0})
         self.record["outcome"] = "built" if r["rc"] == 0 else "broken"
@@ -697,6 +704,29 @@ def left_items(rep: dict | None) -> list[dict]:
     return out
 
 
+def build_failures(rec: dict) -> dict | None:
+    """What a failed build broke, from its log tail, when no repair ran to say so ([bump] repair =
+    false, dalek 2026-12-16): Lake's list of failed modules and Lean's first errors. None if the build
+    passed or a report exists."""
+    if (rec.get("build") or {}).get("ok", True):
+        return None
+    step = next((s for s in rec.get("steps", []) if s["step"] == "build"), {})
+    tail = step.get("tail") or []
+    modules, errors, listing = [], [], False
+    for line in tail:
+        if line.startswith("Some required targets logged failures"):
+            listing = True
+        elif listing and line.startswith("- "):
+            modules.append(line[2:].strip())
+        else:
+            listing = False
+            if line.startswith("error: ") and line != "error: build failed":
+                errors.append(line.removeprefix("error: "))
+    if step.get("errors") is not None:  # every error line of the build, not only the tail's
+        errors = [e.removeprefix("error: ") for e in step["errors"]]
+    return {"modules": modules, "errors": errors}
+
+
 def shortrev(rev: str | None) -> str:
     """A rev for a table: a commit to 7 characters, a tag as it is."""
     return (rev or "?")[:7] if re.fullmatch(r"[0-9a-f]{40}", rev or "") else (rev or "?")
@@ -736,6 +766,7 @@ def cell(rec: dict, rep: dict | None) -> dict:
             "lean": (frm.get("lean"), to.get("lean")), "extraction": extraction,
             "broken": n_proofs + n_stmts if rep else (0 if rec.get("outcome") == "built" else None),
             "broken_detail": ", ".join(detail) if rep else "",
+            "failed_modules": len((build_failures(rec) or {}).get("modules", [])) if not rep else 0,
             "repaired": len(fixed), "left": labels, "class": classify(rec, rep),
             "cost": ((rep or {}).get("totals") or {}).get("cost_usd")}
 
@@ -802,6 +833,8 @@ def issue_comment(runs: list[tuple[dict, dict | None, dict | None]], when: str, 
         a, b = r["lean"]
         lean = "–" if not b else (f"`{b.split(':')[-1]}`" if a in (None, b) else f"`{a.split(':')[-1]}` → `{b.split(':')[-1]}`")
         broken = "–" if r["broken"] is None else (f"{r['broken']} ({r['broken_detail']})" if r["broken"] else "0")
+        if r["broken"] is None and r.get("failed_modules"):
+            broken = f"{plural(r['failed_modules'], 'module')} failed, not repaired"
         left = ", ".join(f"{n} `{k}`" for k, n in sorted(r["left"].items())) or ("0" if r["broken"] is not None else "–")
         out.append(f"| {name} | {rng} | {lean} | {r['extraction']} | {broken} | {r['repaired']} | {left} | "
                    f"{r['class']} | {links(rec, urls)} |")
@@ -929,6 +962,14 @@ def pr_body(rec: dict, rep: dict | None) -> str:
             out += ["", f"Model cost: ${t['cost_usd']:.2f} (API-equivalent)."]
     elif rec.get("outcome") == "built":
         out += ["", "Nothing broke: the project builds with the new Aeneas as extracted."]
+    elif fails := build_failures(rec):
+        out += ["", "**Not repaired** (the bot's repair is off for this repo, `[bump] repair = false`). "
+                    + (f"Lake reports {plural(len(fails['modules']), 'module')} failed: "
+                       + ", ".join(f"`{m}`" for m in fails["modules"][:20]) + "." if fails["modules"]
+                       else "The build failed; see the log.")]
+        if fails["errors"]:
+            out += ["", f"First errors ({min(len(fails['errors']), 8)} of {len(fails['errors'])}):", ""]
+            out += [f"- {code(scrub(e, rec), 200)}" for e in fails["errors"][:8]]
     out += ["", "<sub>Made by self-healing-fv (shfv bump). The bot never changes a theorem statement, a "
                 "trusted model or the build config by hand; the pins and the extracted code come from the "
                 "repo's own install and extract scripts.</sub>"]
