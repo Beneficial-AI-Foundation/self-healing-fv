@@ -1,4 +1,4 @@
-# Scheduled Aeneas updates (DESIGN.md §9.7; shfv/bump.py). DRAFT, parked: dispatch only, and the
+# Scheduled Aeneas updates (DESIGN.md §9.7; shfv/bump.py). Weekly on Monday and on dispatch; the
 # publish job is off until a GitHub App exists. For each target with a [bump] section: detect a new
 # Aeneas release (by commit, not by tag), bump the pin on a branch, re-extract with the target's own
 # scripts, build, and let the bot repair what broke (shfv repair, live path). The branch travels as a
@@ -7,8 +7,10 @@
 name: toolchain-bump
 
 on:
-  # Parked: the weekly cron ("41 2 * * 1", Monday) stays off until one dispatched run per target
-  # gives a PR body and issue comment worth posting unedited (docs/CLI.md, "Bump Aeneas").
+  # Monday 02:41 UTC, every target, the newest release with a new commit, agent on, $30 per target.
+  # A schedule has no inputs: AGENT and PER_RUN_USD below give it the dispatch defaults.
+  schedule:
+    - cron: "41 2 * * 1"
   workflow_dispatch:
     inputs:
       target:
@@ -103,8 +105,8 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       TO: ${{ matrix.to }}
-      PER_RUN_USD: ${{ inputs.per_run_usd }}
-      AGENT: ${{ inputs.agent }}
+      PER_RUN_USD: ${{ inputs.per_run_usd || '30' }}
+      AGENT: ${{ github.event_name == 'schedule' || inputs.agent }}
       REPAIR: ${{ matrix.repair }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -143,13 +145,13 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}  # read releases; shfv bump drops it before running anything
           # Keyless first (WIF, docs/ACTIONS.md "Keyless model access"): the federation rule's IDs as
           # repository variables (not secrets). Empty: the key below.
-          ANTHROPIC_FEDERATION_RULE_ID: ${{ inputs.agent && vars.TOOLCHAIN_BUMP_ANTHROPIC_FEDERATION_RULE_ID || '' }}
-          ANTHROPIC_ORGANIZATION_ID: ${{ inputs.agent && vars.TOOLCHAIN_BUMP_ANTHROPIC_ORGANIZATION_ID || '' }}
-          ANTHROPIC_WORKSPACE_ID: ${{ inputs.agent && vars.TOOLCHAIN_BUMP_ANTHROPIC_WORKSPACE_ID || '' }}
-          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.agent && vars.TOOLCHAIN_BUMP_ANTHROPIC_SERVICE_ACCOUNT_ID || '' }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ env.AGENT == 'true' && vars.TOOLCHAIN_BUMP_ANTHROPIC_FEDERATION_RULE_ID || '' }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ env.AGENT == 'true' && vars.TOOLCHAIN_BUMP_ANTHROPIC_ORGANIZATION_ID || '' }}
+          ANTHROPIC_WORKSPACE_ID: ${{ env.AGENT == 'true' && vars.TOOLCHAIN_BUMP_ANTHROPIC_WORKSPACE_ID || '' }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ env.AGENT == 'true' && vars.TOOLCHAIN_BUMP_ANTHROPIC_SERVICE_ACCOUNT_ID || '' }}
           # The key, used only while the variables above are not set; the adapter reads it as
           # ANTHROPIC_API_KEY. To go back from WIF to the key, delete the variables.
-          ANTHROPIC_API_KEY: ${{ inputs.agent && secrets.SHFV_ANTHROPIC_API_KEY || '' }}
+          ANTHROPIC_API_KEY: ${{ env.AGENT == 'true' && secrets.SHFV_ANTHROPIC_API_KEY || '' }}
         run: |
           wif=false
           if [ -n "$ANTHROPIC_FEDERATION_RULE_ID" ] && [ -n "$ANTHROPIC_ORGANIZATION_ID" ]; then wif=true; fi
