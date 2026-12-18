@@ -161,7 +161,7 @@ uv run shfv bump-comment runs/bump/*/bump.json > issue-comment.md               
 - Steps, each with its command, exit status, time and log tail, go to `<out>/bump.json` (default `runs/bump/<target>-<time>/`), with the full log in `bump.log`. Then `pr-body.md` and `issue-comment.md`; the repair's own run is under `<out>/runs/`.
 - The token only reads Aeneas releases; it, the target adapter's key (`ANTHROPIC_API_KEY` for `claude-code`) and its WIF settings leave the environment before the target's scripts run. With `--auth api-key` the key goes to the repair alone; with `--auth wif` or `auto`, `shfv bump` keeps the WIF token file fresh and each repair gets only the file and the IDs.
 - `[[bump.dependencies]]` move first: a BAIF library (`target`, e.g. elliptic-curve for dalek) is bumped and repaired in its own clone under `--work`, also with `--no-repair`; an outside one (`lean_tag`, e.g. VCVio) moves to its tag for the new Lean. Each library gets its own `pr-body.md` under `<out>/deps/<target>/` and a row in `issue-comment.md`.
-- dalek (`--target curve25519-dalek`) needs a clone of BAIF's fork, and on macOS GNU sed first on PATH (`PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"`).
+- dalek (`--target curve25519-dalek`) needs a clone of upstream `dalek-cryptography/curve25519-dalek`, and on macOS GNU sed first on PATH (`PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"`).
 - If Mathlib stays on the old Lean after `lake update aeneas` (a dependency the target pins itself holds it back), the run stops as `dependency-behind`, and the PR body lists the packages to move first.
 - `--to <tag>` bumps to a given release; `--no-repair` stops after the build; `--no-agent` runs the repair's sweep only.
 

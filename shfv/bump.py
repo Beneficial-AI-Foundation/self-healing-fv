@@ -326,7 +326,7 @@ class Bump:
         self.threads = lean_threads or self.cfg["lean"].get("lean_num_threads", 8)
         out.mkdir(parents=True, exist_ok=True)
         self.log = out / "bump.log"
-        # The repo a bump branches from: BAIF's fork for a target that is not BAIF's (upstream dalek).
+        # The repo a bump branches from: [bump] repo if set (another copy of the target), else `github`.
         self.record: dict = {"target": self.target, "github": self.cfg["bump"].get("repo", self.cfg["github"]),
                              "base": self.base, "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                              "steps": []}
