@@ -141,7 +141,7 @@ jobs:
           npm install -g @anthropic-ai/claude-code
       - name: Clone the target (read-only)
         run: |
-          # [bump] repo: BAIF's fork for a target that is not BAIF's (upstream dalek)
+          # [bump] repo, if a target bumps another copy than its `github` repo (none does since 2026-12-18)
           repo=$(python3 -c 'import sys, tomllib; c = tomllib.load(open(sys.argv[1], "rb")); print(c["bump"].get("repo", c["github"]))' "targets/$TARGET.toml")
           git clone --quiet "https://github.com/$repo" "$RUNNER_TEMP/target"
       - name: Bump, extract, build, repair

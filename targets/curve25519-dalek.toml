@@ -67,11 +67,12 @@ runner = "self-healing-fv"
 
 # USD per million tokens; as in dalek-lean-verify.toml (read 2026-10-26).
 [bump]
-# The scheduled Aeneas update (DESIGN.md §9.7) branches from BAIF's fork, never upstream: a human opens
-# the upstream PR. The pin is AENEAS_VERSION.txt (read by lakefile.lean and the install script); both
+# The scheduled Aeneas update (DESIGN.md §9.7) reads upstream main, where the proofs live since PR 927;
+# BAIF's fork has not followed it since (its bump, fork PR 14, was closed 2026-12-18). Read-only, a shadow
+# test agreed with Oliver Butterley (2026-12-18): the branch stays in the run's artifacts and the result
+# goes only to the tracking issue; nothing is posted upstream. The pin is AENEAS_VERSION.txt (read by lakefile.lean and the install script); both
 # scripts run in the Lake project (repo_lean_root). aeneas-translate.sh uses GNU `sed -i`: on macOS,
 # put gnu-sed's gnubin first on PATH. Extraction takes about 11 minutes.
-repo = "Beneficial-AI-Foundation/curve25519-dalek-fork"
 aeneas_pin = "AENEAS_VERSION.txt"
 install = ["scripts/aeneas-install.sh"]
 extract = ["scripts/aeneas-translate.sh"]
