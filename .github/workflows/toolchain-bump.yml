@@ -1,5 +1,5 @@
-# Scheduled Aeneas updates (DESIGN.md §9.7; shfv/bump.py). Weekly on Monday and on dispatch; the
-# publish job is off until a GitHub App exists. For each target with a [bump] section: detect a new
+# Scheduled Aeneas updates (DESIGN.md §9.7; shfv/bump.py). Weekly on Monday and on dispatch. The
+# publish job comments on the tracking issue; PRs on the targets wait for a GitHub App. For each target with a [bump] section: detect a new
 # Aeneas release (by commit, not by tag), bump the pin on a branch, re-extract with the target's own
 # scripts, build, and let the bot repair what broke (shfv repair, live path). The branch travels as a
 # git bundle artifact with pr-body.md and bump.json. Nothing is pushed or posted from the bump job:
@@ -33,6 +33,10 @@ on:
         description: "Runner label for every target instead of its own ([bump] runner, else ubuntu-latest)"
         required: false
         default: ""
+      post:
+        description: "Comment on the tracking issue (TOOLCHAIN_BUMP_ISSUE), as the weekly run does"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -203,13 +207,43 @@ jobs:
             ${{ runner.temp }}/out/deps/*/runs/*/latest/report.json
           if-no-files-found: ignore
 
-  # Not built: needs a GitHub App installed on each target (contents and pull-requests write) and on
-  # the repo holding the tracking issue (issues write). No model key, and it never builds or runs
-  # target code: it fetches the bundle, pushes the branch, opens or updates one PR per target, and
-  # adds one comment to the tracking issue (shfv bump-comment over every target's bump.json).
+  # One comment on the tracking issue (repository variable TOOLCHAIN_BUMP_ISSUE) for the whole run:
+  # shfv bump-comment over every target's bump.json, libraries first. Only from main, on the weekly
+  # run or a dispatch with `post`. Its token can write issues and nothing else; no model access, and
+  # it never builds or runs target code: it reads the bump jobs' records and reports and renders
+  # Markdown. Not built: pushing the branches and opening the PRs on the targets, which needs a
+  # GitHub App on each target (contents and pull-requests write).
   publish:
     needs: bump
-    if: false
+    if: >-
+      ${{ !cancelled() && needs.bump.result != 'skipped' && github.ref == 'refs/heads/main'
+          && vars.TOOLCHAIN_BUMP_ISSUE != '' && (github.event_name == 'schedule' || inputs.post) }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
     steps:
-      - run: echo "parked"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bump-*
+          path: ${{ runner.temp }}/a
+      - name: Comment on the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ vars.TOOLCHAIN_BUMP_ISSUE }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "::error::TOOLCHAIN_BUMP_ISSUE is not an issue number"; exit 1; }
+          recs=()
+          for d in "$RUNNER_TEMP"/a/bump-*/; do
+            for r in "$d"deps/*/bump.json; do [ -f "$r" ] && recs+=("$r"); done
+            [ -f "$d/bump.json" ] && recs+=("$d/bump.json")
+          done
+          [ ${#recs[@]} -gt 0 ] || { echo "no bump.json in the artifacts: nothing to post"; exit 0; }
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          ~/.local/bin/uv run shfv bump-comment "${recs[@]}" --run-url "$RUN_URL" > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+          gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
