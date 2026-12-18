@@ -1060,14 +1060,29 @@ def library(target: str, work: Path, out: Path, lean_threads: int | None) -> Bum
     return Bump(target, clone, "HEAD", work, out, lean_threads)
 
 
+def local_report(record: Path, recorded: str | None) -> Path | None:
+    """The repair report of a bump.json: at its recorded path, else at the same `runs/...` path next to
+    the record, which is where the workflow's artifact keeps it when another job renders the comment
+    (the recorded path is the bump job's runner). None when neither exists."""
+    if not recorded:
+        return None
+    if Path(recorded).exists():
+        return Path(recorded)
+    if "/runs/" in recorded:
+        moved = record.parent / "runs" / recorded.rsplit("/runs/", 1)[1]
+        if moved.exists():
+            return moved
+    return None
+
+
 def comment_main(records: list[Path], when: str | None, run_url: str | None, pr: bool = False) -> int:
     """The tracking-issue comment for several targets' bump.json files (one scheduled run); with `pr`,
     the PR body of each instead. Re-rendering needs no rebuild: the record and the report hold it all."""
     runs = []
     for p in records:
         rec = json.loads(p.read_text())
-        rep_path = (rec.get("repair") or {}).get("report")
-        rep = json.loads(Path(rep_path).read_text()) if rep_path and Path(rep_path).exists() else None
+        rep_file = local_report(p, (rec.get("repair") or {}).get("report"))
+        rep = json.loads(rep_file.read_text()) if rep_file else None
         runs.append((rec, rep, rec.get("urls")))
     if pr:
         print("\n\n".join(pr_body(rec, rep) for rec, rep, _ in runs))

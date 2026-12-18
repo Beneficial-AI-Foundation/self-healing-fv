@@ -530,3 +530,17 @@ def test_the_weekly_schedule_runs_with_the_agent_and_the_cap():
     assert "inputs.agent &&" not in wf  # model access gated on env.AGENT, which covers the schedule
     for v in ("FEDERATION_RULE_ID", "ORGANIZATION_ID", "WORKSPACE_ID", "SERVICE_ACCOUNT_ID"):
         assert f"${{{{ env.AGENT == 'true' && vars.TOOLCHAIN_BUMP_ANTHROPIC_{v} || '' }}}}" in wf
+
+
+def test_the_report_is_found_next_to_the_record_when_another_job_renders(tmp_path):
+    """The publish job renders the comment from downloaded artifacts: bump.json names the report at the
+    bump job's runner path, and the artifact keeps it at the same runs/... path next to the record."""
+    rec = tmp_path / "bump-x" / "bump.json"
+    moved = tmp_path / "bump-x" / "runs" / "x-live-1" / "latest" / "report.json"
+    moved.parent.mkdir(parents=True)
+    moved.write_text("{}")
+    rec.write_text("{}")
+    assert bump.local_report(rec, "/home/runner/work/_temp/out/runs/x-live-1/latest/report.json") == moved
+    assert bump.local_report(rec, str(moved)) == moved
+    assert bump.local_report(rec, "/home/runner/work/_temp/out/runs/other/latest/report.json") is None
+    assert bump.local_report(rec, None) is None
