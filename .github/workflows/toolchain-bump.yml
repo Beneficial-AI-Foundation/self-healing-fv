@@ -177,7 +177,10 @@ jobs:
           rec="$RUNNER_TEMP/out/bump.json"
           [ -f "$rec" ] || exit 0
           branch=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("branch") or "")' "$rec")
-          [ -z "$branch" ] || git -C "$RUNNER_TEMP/target" bundle create "$RUNNER_TEMP/out/branch.bundle" "$branch" ^origin/HEAD
+          # A bump that stopped before its commit (dependency-behind, run 50716333242) has nothing to bundle.
+          if [ -n "$branch" ] && [ -n "$(git -C "$RUNNER_TEMP/target" rev-list "$branch" ^origin/HEAD 2>/dev/null)" ]; then
+            git -C "$RUNNER_TEMP/target" bundle create "$RUNNER_TEMP/out/branch.bundle" "$branch" ^origin/HEAD
+          fi
           # Each library bumped first (out/deps/<library>/), from its clone under the work directory.
           for lrec in "$RUNNER_TEMP"/out/deps/*/bump.json; do
             [ -f "$lrec" ] || continue

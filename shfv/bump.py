@@ -489,15 +489,20 @@ class Bump:
         if d.get("target"):
             lib = self.libraries.get(pkg)
             rec = lib.record if lib else {}
-            ok = rec.get("outcome") == "built" or bool(rec.get("repair_commit") and
-                                                       (rec.get("repair") or {}).get("verdict") == "accepted")
+            ok = rec.get("outcome") in ("built", "up-to-date") or bool(
+                rec.get("repair_commit") and (rec.get("repair") or {}).get("verdict") == "accepted")
             row.update({"how": "library", "target": d["target"], "library_outcome": rec.get("outcome"),
                         "library_verdict": (rec.get("repair") or {}).get("verdict")})
             if not ok:
                 return self.stop(row)
             rev = rec.get("repair_commit") or rec["bump_commit"]
-            path.write_text(write_require(path.read_text(), pkg, rev, lean, git_url=str(lib.clone)))
-            row.update({"to": rev, "local": True})
+            if rec.get("outcome") == "up-to-date":
+                # A commit already on the library's default branch: required from where it was, as merged.
+                path.write_text(write_require(path.read_text(), pkg, rev, lean))
+                row.update({"to": rev})
+            else:
+                path.write_text(write_require(path.read_text(), pkg, rev, lean, git_url=str(lib.clone)))
+                row.update({"to": rev, "local": True})
         elif d.get("lean_tag"):
             tag = lean_tag(facts["lean"])
             m = re.match(r"https://github\.com/([^/]+/[^/]+?)(?:\.git)?/?$", spec.get("git") or "")
@@ -552,6 +557,15 @@ class Bump:
             self.save()
             return False
         sh(["git", "-C", str(tree), "add", "-A"], tree, self.log)
+        if not git(tree, "status", "--porcelain"):
+            # Already on the release's Lean and Mathlib (its own bump merged, elliptic-curve PR 2 on
+            # 2026-12-18; scheduled run 50716333242 then stopped here on an empty commit): nothing to
+            # commit, build or repair. Its current commit is what the target requires (move_dependency).
+            self.record["bump_commit"] = git(tree, "rev-parse", "HEAD")
+            self.record["outcome"] = "up-to-date"
+            self.step("commit", {"seconds": 0, "result": "nothing to commit: already on the release's Lean and Mathlib"})
+            self.save()
+            return True
         msg = (f"Bump Lean and Mathlib for Aeneas {tag}\n\n{self.record['from']['lean']} → {facts['lean']}, "
                f"Mathlib {old['rev']} → {facts['mathlib']} (what Aeneas {tag} requires).\n"
                "Made by self-healing-fv (shfv bump).")
@@ -894,7 +908,9 @@ def pr_body(rec: dict, rep: dict | None) -> str:
         out += ["", "Dependencies moved first, so that Lake resolves one Lean and one Mathlib:", "",
                 "| Package | From | To | How |", "|---|---|---|---|"]
         for m in moved:
-            if m.get("how") == "library":
+            if m.get("how") == "library" and m.get("library_outcome") == "up-to-date":
+                how = f"BAIF library (`{m['target']}`), already on the release's Lean and Mathlib: its current commit"
+            elif m.get("how") == "library":
                 how = (f"BAIF library, bumped first (`{m['target']}`: "
                        + (m.get("library_verdict") or m.get("library_outcome") or "not run") + ")")
                 if m.get("local"):
