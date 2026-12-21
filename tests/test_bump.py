@@ -617,3 +617,9 @@ def test_trusted_models_that_aeneas_starts_modelling_are_named(tmp_path):
            "`alloc::vec::{alloc::vec::Vec<@T>}::is_empty`, so the local copy in `SrcTranslated/FunsExternal.lean` " \
            "should go; it changes its model of" in body
     assert bump.now_in_aeneas(proj, ["SrcTranslated/FunsExternal.lean"], {}) == []
+    # A protected directory (dalek's `ForHumans/Specs/External/`, libsignal's `rust/Libsignal/Translated/`)
+    # is searched too (docs audit 2026-12-21: only files were).
+    (proj / "External/Alloc").mkdir(parents=True)
+    (proj / "External/Alloc/Vec.lean").write_text('@[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::is_empty"]\nopaque c : Nat\n')
+    assert bump.now_in_aeneas(proj, ["External/"], up) == [
+        {"file": "External/Alloc/Vec.lean", "rust": "alloc::vec::{alloc::vec::Vec<@T>}::is_empty", "upstream": "added"}]
