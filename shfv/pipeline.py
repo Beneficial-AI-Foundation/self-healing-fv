@@ -813,6 +813,8 @@ class Run:
                         # What the gate holds the bot to (§4.9), also when no gate verdict is recorded
                         # (a G0 rejection, an ineligible case).
                         "reference": self.reference, "repairs": [], "escalations": []}
+        if not self.live:  # the replay record's own verdict, e.g. "no break: …" (live: live_analysis)
+            report["replay_verdict"] = self.replay.get("verdict")
         try:
             t0 = time.time()
             self.prepare()
@@ -1689,12 +1691,13 @@ def summarize_gate(g: dict) -> dict:
 
 def overall(report: dict) -> str:
     """accepted | partially-accepted (some repairs accepted, the rest needs a human, §4.3) |
-    passed-without-kernel-replay | escalated | failed (infrastructure or gate) | no-break (live:
-    the head builds, nothing to repair)."""
+    passed-without-kernel-replay | escalated | failed (infrastructure or gate) | no-break (the head,
+    or a replay's broken state, builds: nothing to repair)."""
     if "error" in report:
         return "failed"
     outs = [e.get("outcome") for e in report["repairs"]] + [e["outcome"] for e in report["escalations"]]
-    if not outs and (report.get("live_analysis") or {}).get("verdict", "").startswith("no break"):
+    analysis = (report.get("live_analysis") or {}).get("verdict") or report.get("replay_verdict") or ""
+    if not outs and analysis.startswith("no break"):
         return "no-break"
     gv = report.get("gate", {}).get("verdict")
     if outs and all(o in ("infrastructure-failure", "gate-unavailable") for o in outs):

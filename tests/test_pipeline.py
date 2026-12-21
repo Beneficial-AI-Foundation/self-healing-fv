@@ -1034,3 +1034,13 @@ def test_the_delivery_checks_record_facts_for_an_own_sorry():
     assert pipeline.record_admissions(v, {**clean, "h": {"sorry_sources": ["h"]}}) == ["h"]
     assert pipeline.record_admissions(v, {**clean, "T": {"sorry_sources": ["L"]}}) == []  # inherited, not its own
     assert pipeline.record_admissions({**v, "verdict": "rejected"}, {"T": {"sorry_sources": ["T"]}}) == []
+
+
+@pytest.mark.parametrize("extra,want", [
+    ({"replay_verdict": "no break: broken state builds green"}, "no-break"),  # docs audit 2026-12-21
+    ({"live_analysis": {"verdict": "no break: the head builds"}}, "no-break"),
+    ({"replay_verdict": "break confirmed"}, "escalated"),
+    ({"replay_verdict": "no break: broken state builds green", "error": {"outcome": "x"}}, "failed"),
+])
+def test_overall_no_break_for_replays_and_live_runs(extra, want):
+    assert pipeline.overall({"repairs": [], "escalations": [], **extra}) == want
