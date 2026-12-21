@@ -158,3 +158,15 @@ def test_config_checks_find_what_live_runs_and_bumps_need(tmp_path):
     assert any(m == "✗" and "must be equal" in x for m, x in res)
     res = cli.config_checks("t", {"lean": {}, "live": {"enabled": False}}, {"t": {}}, tmp_path)
     assert res[0][0] == "✓" and any(m == "⚠" and "no lean_check" in x for m, x in res)
+
+
+def test_a_config_check_failure_fails_doctor(monkeypatch, capsys, tmp_path):
+    import shutil
+    from gates import proc
+    monkeypatch.setattr(proc, "run", lambda cmd, *a, **k: result(0, stdout=f"{cmd[0]} 1.0"))
+    monkeypatch.setattr(cli, "layout_check", lambda clone, cfg: True)
+    assert cli.doctor(CONFIG, tmp_path) == 0  # control
+    other = tmp_path / "not-in-mining.toml"
+    shutil.copy(CONFIG, other)
+    assert cli.doctor(other, tmp_path) == 1
+    assert '✗ mining/repos.json has no "not-in-mining" entry' in capsys.readouterr().out

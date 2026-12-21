@@ -187,6 +187,7 @@ def test_success_in_dependency_order(toy_case, monkeypatch):
     assert agent.calls[1][1] == ["double_spec"] and agent.calls[1][2] == []  # prompt context is accurate
     assert rep["gate"]["verdict"] == "accepted", rep["gate"]
     assert rep["gate"]["reference"] == "base"  # replay keeps the base as the reference (§4.9)
+    assert "replay_verdict" in rep and rep["replay_verdict"] == toy_case["replay"].get("verdict")
     assert outcomes(rep) == {"double_spec": "repaired", "double_even": "repaired"}
     assert rep["verdict"] == "accepted"
     assert rep["audit"]["outcome"] == "no-change", rep["audit"]  # only extracted code and proofs changed
