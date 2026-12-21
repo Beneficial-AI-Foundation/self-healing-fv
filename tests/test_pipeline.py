@@ -441,6 +441,15 @@ def test_compare_never_runs_without_recorded_input_hashes(toy_case, monkeypatch)
     assert "no input hashes were recorded" in rep["error"]["detail"]
 
 
+def test_a_config_without_lean_num_threads_runs_with_the_default(toy_case, monkeypatch):
+    """Docs audit 2026-12-21: the gate, doctor and bump default it to 8, the pipeline raised KeyError."""
+    import sys
+    monkeypatch.setattr(sys.modules[__name__], "CONFIG", CONFIG.replace("lean_num_threads = 4\n", ""))
+    rep, agent, run = run_case(toy_case, monkeypatch, GOOD, "nothreads")
+    assert run.cfg["lean"]["lean_num_threads"] == 8 and agent.calls
+    assert rep["verdict"] == "accepted", rep.get("error")
+
+
 def test_a_broken_state_that_could_not_be_fingerprinted_stops_before_any_attempt(toy_case, monkeypatch, tmp_path):
     """libsignal-verify 4.35 rerun (2026-11-04): StmtCanon failed on the head's toolchain, so K had no
     records and the broken set no names; the run crashed ordering nameless theorems (IndexError)."""

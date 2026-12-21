@@ -196,6 +196,7 @@ class Run:
         self.unenforced_caps = unenforced_caps or []  # caps the adapter cannot enforce (check_capabilities)
         with open(config, "rb") as f:
             self.cfg = tomllib.load(f)
+        self.cfg["lean"].setdefault("lean_num_threads", 8)  # the gate's, doctor's and bump's default
         # The target's CI fails on warnings (DESIGN.md §3.6): a live run treats a proof that gives one as
         # broken, and a repair that leaves one is not done. Live only: replays keep their recorded ground
         # truth. Routing and display only, never the gate.
