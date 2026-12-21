@@ -133,3 +133,28 @@ def test_install_several_toolchains_reports_each_failure(tmp_path):
 def test_install_needs_a_toolchain(tmp_path):
     r = install(fake_elan(tmp_path, {}))
     assert r.returncode == 2 and "usage:" in r.stderr
+
+
+# The config alone (docs audit 2026-12-21): the mining/repos.json entry, [live] and [bump].
+
+def test_every_target_config_passes_its_config_checks():
+    import json
+    import tomllib
+    repos = json.loads((cli.ROOT / "mining" / "repos.json").read_text())
+    for f in sorted((cli.ROOT / "targets").glob("*.toml")):
+        res = cli.config_checks(f.stem, tomllib.loads(f.read_text()), repos, f.parent)
+        assert not [m for m, _ in res if m == "✗"], (f.stem, res)
+
+
+def test_config_checks_find_what_live_runs_and_bumps_need(tmp_path):
+    cfg = {"lean": {"repo_lean_root": "lean"}, "live": {"enabled": True, "runner": "self-healing-fv"},
+           "bump": {"dependencies": [{"package": "Lib", "target": "nope"}]}}
+    res = cli.config_checks("t", cfg, {}, tmp_path)
+    assert ("✗", 'mining/repos.json has no "t" entry: live runs and bumps need it for a change\'s cause') in res
+    assert any(m == "✗" and "no lean_check" in x and "live.yml" in x for m, x in res)
+    assert any(m == "⚠" and "runner \"self-healing-fv\"" in x for m, x in res)
+    assert any(m == "✗" and "targets/nope.toml" in x for m, x in res)
+    res = cli.config_checks("t", cfg, {"t": {"lean_root": ""}}, tmp_path)
+    assert any(m == "✗" and "must be equal" in x for m, x in res)
+    res = cli.config_checks("t", {"lean": {}, "live": {"enabled": False}}, {"t": {}}, tmp_path)
+    assert res[0][0] == "✓" and any(m == "⚠" and "no lean_check" in x for m, x in res)

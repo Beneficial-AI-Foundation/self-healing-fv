@@ -74,7 +74,7 @@ Needs a clone of the target, `elan`, `uv` (CLI.md section 1). No model is called
 uv run shfv doctor --config targets/<name>.toml --repo <clone>
 ```
 
-Fix every ✗; read every ⚠ (CONFIG.md section 11). `doctor` does not check `[live]`, `[bump]`, `[prices]` or the mining entry.
+Fix every ✗; read every ⚠ (CONFIG.md section 11). `doctor` checks that the mining entry exists and matches, and the basics of `[live]` and `[bump]`; it does not check the check names, the `[bump]` commands or `[prices]`.
 
 Then run the live path once, with no agent, on a recent commit that changed a pin or the extracted code (`python3 mining/mine_history.py --config <name> --repo <clone> --out /tmp/<name>.jsonl` lists them, as does `data/mined/<name>.jsonl` if it exists), or on any commit, to see a `no-break`:
 

@@ -179,6 +179,38 @@ def layout_check(clone: Path, cfg: dict) -> bool:
     return not res["problems"]
 
 
+RETIRED_RUNNERS = {"self-healing-fv": "the larger runner no longer serves this repo (CONFIG.md section 9)"}
+
+
+def config_checks(name: str, cfg: dict, repos: dict, targets: Path) -> list[tuple[str, str]]:
+    """What `doctor` can check in the target config alone (docs audit 2026-12-21): the
+    `mining/repos.json` entry live runs and bumps read, `[live]` and `[bump]`. (mark, message), mark
+    ✗ when a live run or a bump would fail, ⚠ when it would misbehave."""
+    out = []
+    entry = repos.get(name)
+    if entry is None:
+        out.append(("✗", f"mining/repos.json has no \"{name}\" entry: live runs and bumps need it for a change's cause"))
+    elif entry.get("lean_root", "").strip("/") != cfg["lean"].get("repo_lean_root", "").strip("/"):
+        out.append(("✗", f"mining/repos.json \"{name}\" has lean_root \"{entry.get('lean_root', '')}\", the config "
+                         f"repo_lean_root \"{cfg['lean'].get('repo_lean_root', '')}\": they must be equal"))
+    else:
+        out.append(("✓", f"mining/repos.json entry \"{name}\""))
+    if (live := cfg.get("live")) is not None:
+        if not live.get("lean_check"):
+            out.append(("✗" if live.get("enabled") else "⚠",
+                        "[live] has no lean_check: pr-repair.yml" + (" and live.yml" if live.get("enabled") else "")
+                        + " skip every PR"))
+        if why := RETIRED_RUNNERS.get(live.get("runner", "")):
+            out.append(("⚠", f"[live] runner \"{live['runner']}\": {why}, so live.yml's runs on it queue"))
+    if (bump := cfg.get("bump")) is not None:
+        if why := RETIRED_RUNNERS.get(bump.get("runner", "")):
+            out.append(("⚠", f"[bump] runner \"{bump['runner']}\": {why}, so the weekly update queues"))
+        for d in bump.get("dependencies", []):
+            if (t := d.get("target")) and not (targets / f"{t}.toml").is_file():
+                out.append(("✗", f"[bump] dependency {d.get('package')}: no target config targets/{t}.toml"))
+    return out
+
+
 DOCTOR_TIMEOUT = 180
 DOCTOR_TAIL = 20
 
@@ -229,6 +261,10 @@ def doctor(config: Path, repo: Path | None = None, work: Path = WORK, runs: Path
             continue
         ok &= r.returncode == 0
         print(check_line(label, r))
+    repos = json.loads((ROOT / "mining" / "repos.json").read_text())
+    for mark, msg in config_checks(config.stem, cfg, repos, config.parent):
+        ok &= mark != "✗"
+        print(f"{mark} {msg}")
     print(f"{'✓' if clone.is_dir() else '✗'} target clone: {clone}" + ("" if clone.is_dir() else " (pass --repo to shfv repair)"))
     print(f"{'✓' if work.is_dir() else '•'} replay workspaces: {work}" + ("" if work.is_dir() else " (created on first run)"))
     for w in location_warnings(work, runs, [clone]):
