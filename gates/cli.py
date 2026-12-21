@@ -55,6 +55,8 @@ def input_hashes(cfg: dict, base: Path, broken: Path, head_tree: Path | None) ->
            "broken": hashlib.sha256(broken.read_bytes()).hexdigest()}
     if head_tree is not None:
         root = head_tree.resolve() / snapshot.workspace_project(cfg)
+        if not root.is_dir():
+            raise FileNotFoundError(f"head tree {root}: no such directory")
         h = hashlib.sha256()
         for p in sorted(root.rglob("*.lean")):
             rel = p.relative_to(root)
@@ -134,20 +136,20 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--after", type=Path, required=True)
     d.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
-    if a.cmd == "version":
-        print(version())
-        return 0
-    cfg = load_config(a.config)
-    if a.cmd == "input-hashes":
-        print(json.dumps(input_hashes(cfg, a.base, a.broken, a.head_tree)))
-        return 0
-    if a.cmd == "tree-hash":
-        tree = a.tree.resolve() / snapshot.workspace_project(cfg)
-        hcfg = snapshot.present_roots(tree, cfg)[0] if a.allow_absent_roots else cfg
-        print(json.dumps({"inputs_sha256": snapshot.inputs_hash(hcfg, tree),
-                          "config_sha256": snapshot.config_hash(cfg), "gate_version": version()}))
-        return 0
-    try:
+    try:  # everything that reads an input fails as 2, never as 1 ("not accepted")
+        if a.cmd == "version":
+            print(version())
+            return 0
+        cfg = load_config(a.config)
+        if a.cmd == "input-hashes":
+            print(json.dumps(input_hashes(cfg, a.base, a.broken, a.head_tree)))
+            return 0
+        if a.cmd == "tree-hash":
+            tree = a.tree.resolve() / snapshot.workspace_project(cfg)
+            hcfg = snapshot.present_roots(tree, cfg)[0] if a.allow_absent_roots else cfg
+            print(json.dumps({"inputs_sha256": snapshot.inputs_hash(hcfg, tree),
+                              "config_sha256": snapshot.config_hash(cfg), "gate_version": version()}))
+            return 0
         if a.cmd == "snapshot":
             if a.apply:
                 # The diff is applied only to audited sources; protected paths never reach a build.
@@ -187,8 +189,12 @@ def main(argv: list[str] | None = None) -> int:
         tampered = None
         if a.expect_hashes:
             want = json.loads(a.expect_hashes.read_text())
-            have = input_hashes(cfg, a.base, a.broken, a.head_tree if "head_tree" in want else None)
-            tampered = sorted(k for k in want.keys() | have.keys() if want.get(k) != have.get(k))
+            if not isinstance(want, dict):
+                raise ValueError("--expect-hashes is not a JSON object of hashes")
+            # The head tree is checked whenever it is an input: a recorded set without it is a mismatch.
+            have = input_hashes(cfg, a.base, a.broken, a.head_tree)
+            tampered = sorted(k if k in want and k in have else f"{k} ({'not recorded' if k in have else 'not given'})"
+                              for k in want.keys() | have.keys() if want.get(k) != have.get(k))
         res = compare.compare(cfg, base, broken, read_json(a.candidate), diff, reference=a.reference,
                               stubs=json.loads(a.stubs.read_text()) if a.stubs else None, head_sources=head_sources,
                               tampered=tampered, acceptance=a.acceptance)

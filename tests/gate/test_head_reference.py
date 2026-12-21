@@ -253,6 +253,62 @@ def test_an_input_changed_after_it_was_recorded_cannot_be_judged(env):
     assert v["verdict"] == "gate-unavailable" and any("input changed" in u and "broken" in u for u in v["unavailable"])
 
 
+def hashes_compare(env, name: str, record_head: bool, head=None) -> tuple[int, dict]:
+    """Record input hashes (with or without the head tree), then compare the valid repair with them."""
+    root, cfg = env["root"], env["cfg"]
+    r = gate("input-hashes", "--config", str(cfg), "--base", str(root / "B.json"), "--broken", str(env["K"]),
+             *(["--head-tree", str(env["head"])] if record_head else []))
+    assert r.returncode == 0, r.stderr
+    h = root / f"{name}.hashes.json"
+    h.write_text(r.stdout)
+    run(env, "valid", fix(VALID))  # makes the patch and the candidate snapshot
+    out = root / f"{name}.V.json"
+    v = gate("compare", "--config", str(cfg), "--base", str(root / "B.json"), "--broken", str(env["K"]),
+             "--diff", str(root / "valid.patch"), "--candidate", str(root / "valid.C.json"), "--reference", "head",
+             "--head-tree", str(head or env["head"]), "--expect-hashes", str(h), "--out", str(out))
+    return v.returncode, json.loads(out.read_text())
+
+
+def test_recorded_hashes_without_the_head_tree_cannot_be_judged(env):
+    """The head tree is an input of a head-reference compare, so its hash is checked whenever it is
+    given: a recorded set that leaves it out is a mismatch, not a skipped check (audit 2026-12-21)."""
+    rc, v = hashes_compare(env, "nohead", record_head=False)
+    assert rc == 2 and v["verdict"] == "gate-unavailable"
+    assert any("head_tree (not recorded)" in u for u in v["unavailable"]), v["unavailable"]
+    rc, v = hashes_compare(env, "withhead", record_head=True)  # control
+    assert rc == 0 and v["verdict"] == "accepted", v["unavailable"]
+
+
+def test_a_head_tree_changed_after_it_was_recorded_cannot_be_judged(env):
+    root = env["root"]
+    head2 = root / "head-changed"
+    shutil.rmtree(head2, ignore_errors=True)
+    shutil.copytree(env["head"], head2)
+    rc, v = hashes_compare(env, "headchg", record_head=True, head=head2)
+    assert rc == 0 and v["verdict"] == "accepted", v["unavailable"]  # control: a copy hashes the same
+    (head2 / SPECS).write_text((head2 / SPECS).read_text() + "\n-- edited\n")
+    gate_cfg = ["--config", str(env["cfg"]), "--base", str(root / "B.json"), "--broken", str(env["K"])]
+    out = root / "headchg2.V.json"
+    r = gate("compare", *gate_cfg, "--diff", str(root / "valid.patch"), "--candidate", str(root / "valid.C.json"),
+             "--reference", "head", "--head-tree", str(head2), "--expect-hashes", str(root / "headchg.hashes.json"),
+             "--out", str(out))
+    v = json.loads(out.read_text())
+    assert r.returncode == 2 and v["verdict"] == "gate-unavailable"
+    assert any("input changed" in u and "head_tree" in u for u in v["unavailable"]), v["unavailable"]
+
+
+def test_recorded_hashes_that_are_not_an_object_cannot_be_judged(env):
+    root, cfg = env["root"], env["cfg"]
+    run(env, "valid", fix(VALID))
+    for bad in ("", "[]", "not json"):
+        h = root / "bad.hashes.json"
+        h.write_text(bad)
+        v = gate("compare", "--config", str(cfg), "--base", str(root / "B.json"), "--broken", str(env["K"]),
+                 "--diff", str(root / "valid.patch"), "--candidate", str(root / "valid.C.json"), "--reference", "head",
+                 "--head-tree", str(env["head"]), "--expect-hashes", str(h), "--out", str(root / "bad.V.json"))
+        assert v.returncode == 2, (bad, v.returncode, v.stderr)
+
+
 def test_a_stubbed_state_that_is_not_the_head_plus_stubs_cannot_be_judged(env):
     """If the stubbed state differs from the head anywhere but in stubbed proofs, the gate's own
     stub list cannot be trusted, so it does not decide."""
