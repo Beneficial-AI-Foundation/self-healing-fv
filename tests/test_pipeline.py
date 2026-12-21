@@ -398,6 +398,49 @@ def test_a_tree_the_gate_refuses_to_hash_is_gate_unavailable_with_the_gates_reas
     assert "JSONDecodeError" not in rep["error"]["detail"]
 
 
+def test_a_failed_input_hash_step_stops_before_any_attempt(toy_case, monkeypatch):
+    """`gate input-hashes` failing (docs audit 2026-12-21: it exited 1 with empty output, and the run went
+    on with the tamper check silently left out of compare, §9.3): the run is gate-unavailable. Exit 2 is
+    what the gate gives now; `test_input_hashes_that_are_not_a_complete_record…` covers exit 1 too."""
+    real = pipeline.gate
+
+    def failing_gate(*args, check=True):
+        if args[0] == "input-hashes":
+            return pipeline.proc.Result(2, "", "gate: FileNotFoundError: K.json\n", False)
+        return real(*args, check=check)
+    monkeypatch.setattr(pipeline, "gate", failing_gate)
+    rep, agent, _ = run_case(toy_case, monkeypatch, GOOD, "nohashes", expect_error=True)
+    assert rep["error"]["outcome"] == "gate-unavailable", rep["error"]
+    assert "gate input-hashes: gate: FileNotFoundError: K.json" in rep["error"]["detail"]
+    assert not agent.calls and rep["totals"]["attempts"] == 0
+
+
+@pytest.mark.parametrize("live,result,why", [
+    (False, (1, "", ""), "exit 1"),
+    (False, (0, "", ""), "not JSON"),
+    (False, (0, "[]", ""), "missing hashes"),
+    (False, (0, '{"base": "a"}', ""), "missing hashes"),
+    (False, (0, '{"base": "a", "broken": ""}', ""), "missing hashes"),
+    (True, (0, '{"base": "a", "broken": "b"}', ""), "missing hashes"),  # live: the head tree is an input
+])
+def test_input_hashes_that_are_not_a_complete_record_are_gate_unavailable(monkeypatch, tmp_path, live, result, why):
+    from types import SimpleNamespace
+    monkeypatch.setattr(pipeline, "gate", lambda *a, check=True: pipeline.proc.Result(*result, False))
+    run = SimpleNamespace(config=tmp_path / "t.toml", live=live, case_dir=tmp_path)
+    with pytest.raises(pipeline.GateUnavailable, match=why):
+        Run.record_input_hashes(run, tmp_path / "B.json", tmp_path / "K.json")
+    ok = '{"base": "a", "broken": "b"' + (', "head_tree": "c"' if live else "") + "}"
+    monkeypatch.setattr(pipeline, "gate", lambda *a, check=True: pipeline.proc.Result(0, ok, "", False))
+    assert Run.record_input_hashes(run, tmp_path / "B.json", tmp_path / "K.json") == ok
+
+
+def test_compare_never_runs_without_recorded_input_hashes(toy_case, monkeypatch):
+    monkeypatch.setattr(Run, "record_input_hashes", lambda self, B, K: "")
+    rep, _, _ = run_case(toy_case, monkeypatch, GOOD, "emptyhashes", expect_error=True)
+    assert rep["error"]["outcome"] == "gate-unavailable", rep["error"]
+    assert "no input hashes were recorded" in rep["error"]["detail"]
+
+
 def test_a_broken_state_that_could_not_be_fingerprinted_stops_before_any_attempt(toy_case, monkeypatch, tmp_path):
     """libsignal-verify 4.35 rerun (2026-11-04): StmtCanon failed on the head's toolchain, so K had no
     records and the broken set no names; the run crashed ordering nameless theorems (IndexError)."""
