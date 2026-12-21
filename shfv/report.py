@@ -496,9 +496,11 @@ def change_trust_note(r: dict) -> list[str]:
     """When the gate's G1/G2 failures, or the case's ineligibility, come from the change's own trust
     changes rather than the bot's edits: what the change did to the trusted models (libsignal-verify
     PR 17). Only when the change's audit accounts for every one of them: missing frozen declarations
-    the change removed (G1), new axioms the change added to the same declarations (G2)."""
+    the change removed (G1), new axioms the change added to the same declarations (G2).
+    Base reference only (replays, and live records from before 2026-10-30): against the head (§4.9)
+    the change's own trust changes are not held against the bot, so they cannot explain a failure."""
     a, g = r.get("audit") or {}, r.get("gate") or {}
-    if a.get("outcome") != "changed":
+    if a.get("outcome") != "changed" or (g.get("reference") or r.get("reference")) == "head":
         return []
     removed = {x["decl"]: x for x in a.get("removed", [])}
     added_ax = {x["decl"]: set(x["added"]) for x in a.get("axioms_changed", [])}

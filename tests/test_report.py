@@ -246,6 +246,19 @@ def test_a_rejection_the_change_does_not_explain_gets_no_such_note():
     assert "come from the change itself" not in render(r)
 
 
+def test_a_head_reference_rejection_gets_no_change_trust_note():
+    """Against the head (§4.9) the change's own trust changes are not the bot's to answer for, so they
+    cannot explain a rejection (docs audit 2026-12-21)."""
+    r = trust_rewrite()
+    r["gate"]["reference"] = "head"
+    assert "come from the change itself" not in render(r)
+    r = trust_rewrite()
+    r.pop("gate")
+    r["reference"] = "head"
+    r["broken"]["missing_frozen"] = ["proto.Msg.compute_mac", "generic_array.GenericArray"]
+    assert "No repair was attempted: 2 declarations" not in render(r)
+
+
 def test_an_ineligible_case_says_what_the_change_did():
     r = trust_rewrite()
     r.pop("gate")
