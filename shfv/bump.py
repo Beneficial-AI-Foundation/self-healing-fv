@@ -276,7 +276,9 @@ def compare(api, old: str, new: str) -> dict:
     """The Aeneas commits between two tags: count, link and the first lines of their messages."""
     c = api(f"/repos/{AENEAS}/compare/{old}...{new}")
     return {"total": c.get("total_commits"), "url": f"https://github.com/{AENEAS}/compare/{old}...{new}",
-            "subjects": [x["commit"]["message"].splitlines()[0] for x in c.get("commits", [])][-30:]}
+            "subjects": [x["commit"]["message"].splitlines()[0] for x in c.get("commits", [])][-30:],
+            "rust_funs": rust_fun_changes([x.get("patch") or "" for x in c.get("files", [])
+                                           if x.get("filename", "").startswith("backends/lean/")])}
 
 
 # ---------------------------------------------------------------- running steps
@@ -434,6 +436,9 @@ class Bump:
         root = f"{self.lean_root}/" if self.lean_root else ""
         self.record["extraction"] = {"files_changed": changed, "extracted_changed": [
             p for p in changed if p.removeprefix(root) in self.cfg["protected"]["extracted"]]}
+        if dup := now_in_aeneas(proj, self.cfg["protected"].get("trusted_models", []),
+                                (self.record.get("range") or {}).get("rust_funs") or {}):
+            self.record["now_in_aeneas"] = dup
         msg = (f"Bump Aeneas to {tag}\n\n{self.record['from']['tag']} → {tag} "
                f"(Aeneas {facts['commit'][:7]}, Charon {facts['charon_commit'][:7]}, {facts['lean']}).\n"
                "Pins, lake-manifest.json and the re-extracted Lean code, made by self-healing-fv (shfv bump).")
@@ -808,6 +813,42 @@ def dependency_lines(rec: dict) -> list[str]:
     return out
 
 
+RUST_FUN = re.compile(r'rust_fun\s*"([^"]+)"')
+
+
+def rust_fun_changes(patches: list[str]) -> dict:
+    """The Rust functions an Aeneas range starts modelling in its Lean library (`added`: a new
+    `rust_fun` attribute) or whose model changes (`changed`: a `def`/`opaque` line edited right under
+    an unchanged one), from the compare API's patches of `backends/lean/`. Best effort: GitHub leaves
+    out the patch of a very large file."""
+    added, changed = set(), set()
+    for patch in patches:
+        lines = (patch or "").splitlines()
+        for k, ln in enumerate(lines):
+            for name in RUST_FUN.findall(ln):
+                if ln.startswith("+"):
+                    added.add(name)
+                elif any(x[:1] in "+-" and re.search(r"\b(def|opaque|theorem)\b", x) for x in lines[k + 1:k + 3]):
+                    changed.add(name)
+    return {"added": sorted(added), "changed": sorted(changed - added)}
+
+
+def now_in_aeneas(proj: Path, trusted: list[str], upstream: dict) -> list[dict]:
+    """The repo's trusted models (`[protected] trusted_models`, e.g. FunsExternal.lean) that declare a
+    Rust function this Aeneas range starts modelling, or whose Aeneas model changes (`upstream`, from
+    rust_fun_changes). Those local copies should go or be checked. SPQR PR 855 (2026-12-17) removed
+    `Vec::is_empty` and `core::array::from_fn` (added) and `debug_struct_field2_finish` (changed) by
+    hand, while the bot saw only a linter copy. Display only: the bot never edits a trusted model."""
+    kind = {n: "added" for n in upstream.get("added", [])} | {n: "changed" for n in upstream.get("changed", [])}
+    out = []
+    for rel in trusted:
+        p = proj / rel
+        if p.is_file():
+            out += [{"file": rel, "rust": n, "upstream": kind[n]}
+                    for n in RUST_FUN.findall(p.read_text(errors="replace")) if n in kind]
+    return out
+
+
 def scrub(line: str, rec: dict) -> str:
     """A log line without the machine's paths: the bump tree becomes `.`, the home directory `~`."""
     if rec.get("tree"):
@@ -930,6 +971,19 @@ def pr_body(rec: dict, rep: dict | None) -> str:
     out += ["", f"**Looks like:** {c['class']} (rule-based first guess)."]
     if deps := dependency_lines(rec):
         out += ["", *deps]
+    if dup := rec.get("now_in_aeneas"):
+        files = " and ".join(f"`{x}`" for x in sorted({d["file"] for d in dup}))
+        new = [d["rust"] for d in dup if d.get("upstream") == "added"]
+        chg = [d["rust"] for d in dup if d.get("upstream") == "changed"]
+        bits = []
+        if new:
+            bits.append(f"this Aeneas range starts modelling {names_list(new, 8)}, so the local "
+                        f"cop{'ies' if len(new) != 1 else 'y'} in {files} should go")
+        if chg:
+            bits.append(f"it changes its model of {names_list(chg, 8)}, which {files} also declare"
+                        f"{'s' if ' and ' not in files else ''}: check the local cop{'ies' if len(chg) != 1 else 'y'}")
+        out += ["", "**Trusted models to update** (the bot never edits them): " + "; ".join(bits)
+                + ". Proofs that used the local copies may need the Aeneas specs."]
     if rep:
         fixed = [e["theorem"] for e in rep.get("repairs", []) if e.get("outcome") == "repaired"]
         if fixed:

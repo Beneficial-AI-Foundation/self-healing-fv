@@ -126,7 +126,39 @@ def protected_kind(cfg: dict, path: str) -> str | None:
     return None
 
 
-def protected_files(rep: dict, cfg: dict, copies: list[dict] | None = None) -> None:
+def _raw(url: str, timeout: float = 20) -> str | None:
+    """A GitHub file's text from its blob URL, or None (best effort: display only)."""
+    import urllib.request
+    m = re.match(r"https://github\.com/([^/]+/[^/]+)/blob/(.+)$", url or "")
+    if not m:
+        return None
+    try:
+        with urllib.request.urlopen(f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}", timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+    except Exception:
+        return None
+
+
+def upstream_change(line: str, old: str, new: str) -> dict | None:
+    """How upstream changed the call on a copy's failing `line`, between the old and the new upstream
+    file: the old and new upstream lines that use the same function, when they differ. SPQR's header
+    linter copy failed at `directoryDependencyCheck mainModule`; upstream's new line is
+    `directoryDependencyCheck srcDir mainModule`, and the fix (SPQR PR 855) was that one argument, not
+    a re-copy. None when there is no single such pair."""
+    names = [n for n in re.findall(r"[A-Za-z_][\w.']*", line) if "." in n or n[0].islower()]
+    for n in sorted(set(names), key=len, reverse=True):
+        short = n.split(".")[-1]
+        if len(short) < 6:
+            continue
+        a = [ln.strip() for ln in old.splitlines() if re.search(rf"\b{re.escape(short)}\b", ln)]
+        b = [ln.strip() for ln in new.splitlines() if re.search(rf"\b{re.escape(short)}\b", ln)]
+        if len(a) == 1 and len(b) == 1 and a != b:
+            return {"name": short, "old": a[0], "new": b[0]}
+    return None
+
+
+def protected_files(rep: dict, cfg: dict, copies: list[dict] | None = None,
+                    project: Path | None = None) -> None:
     """Mark escalations in protected files (`protected`: the list), and give those the target config
     names as repo-local copies of upstream code (`[[copies]]`) a `copy_of`: what it copies and a
     link to the upstream file at the pin the change moved to (SPQR's `HeaderLinter/`, a copy of
@@ -148,6 +180,15 @@ def protected_files(rep: dict, cfg: dict, copies: list[dict] | None = None) -> N
             e["copy_of"] = {"path": p, "upstream": c.get("upstream"), "package": c.get("package"), "rev": rev,
                             "url": c["url"].replace("{rev}", rev) if c.get("url") and rev else None,
                             "note": c.get("note")}
+            old_rev = (pins.get(c.get("package") or "") or [None, None])[0]
+            if project is not None and e.get("line") and c.get("url") and rev and old_rev:
+                try:
+                    line = (project / f).read_text(errors="replace").splitlines()[int(e["line"]) - 1]
+                except (OSError, IndexError, ValueError):
+                    line = ""
+                old, new = _raw(c["url"].replace("{rev}", old_rev)), _raw(e["copy_of"]["url"])
+                if line and old and new and (ch := upstream_change(line, old, new)):
+                    e["copy_of"]["upstream_change"] = ch
             break
 
 
@@ -168,5 +209,5 @@ def enrich(rep: dict, case_dir: Path, cfg: dict | None = None) -> dict:
         pass
     if cfg:
         # Copies are display hints: the current config's, if it names any, else the run's.
-        protected_files(rep, cfg, (target_config(rep, current=True) or {}).get("copies") or cfg.get("copies"))
+        protected_files(rep, cfg, (target_config(rep, current=True) or {}).get("copies") or cfg.get("copies"), project)
     return rep

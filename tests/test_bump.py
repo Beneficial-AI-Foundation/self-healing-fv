@@ -587,3 +587,33 @@ def test_the_report_is_found_next_to_the_record_when_another_job_renders(tmp_pat
     assert bump.local_report(rec, str(moved)) == moved
     assert bump.local_report(rec, "/home/runner/work/_temp/out/runs/other/latest/report.json") is None
     assert bump.local_report(rec, None) is None
+
+
+def test_trusted_models_that_aeneas_starts_modelling_are_named(tmp_path):
+    """SPQR PR 855 removed FunsExternal's own `Vec::is_empty` (Aeneas started modelling it) and
+    `debug_struct_field2_finish` (Aeneas changed its model) by hand; the bump names both from the
+    Aeneas compare patches (display only), and not what Aeneas modelled already."""
+    patches = [
+        '@@ -1,2 +1,4 @@\n+@[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::is_empty"]\n+def alloc.vec.Vec.is_empty := 0\n',
+        "@@ -16,3 +16,4 @@\n @[expose, rust_fun \"core::fmt::{core::fmt::Formatter<'a>}::debug_struct_field2_finish\", simp]\n"
+        "-def core.fmt.Formatter.debug_struct_field2_finish (fmt) (_ : Str)\n+def core.fmt.Formatter.debug_struct_field2_finish (fmt) (_names : Str)\n"
+        ' @[rust_fun "core::result::{core::result::Result<@T, @E>}::is_ok"]\n def unchanged := 0\n',
+    ]
+    up = bump.rust_fun_changes(patches)
+    assert up == {"added": ["alloc::vec::{alloc::vec::Vec<@T>}::is_empty"],
+                  "changed": ["core::fmt::{core::fmt::Formatter<'a>}::debug_struct_field2_finish"]}
+    proj = tmp_path / "p"
+    (proj / "SrcTranslated").mkdir(parents=True)
+    (proj / "SrcTranslated/FunsExternal.lean").write_text(
+        '@[rust_fun\n  "alloc::vec::{alloc::vec::Vec<@T>}::is_empty"]\ndef alloc.vec.Vec.is_empty := 0\n'
+        '@[rust_fun "core::fmt::{core::fmt::Formatter<\'a>}::debug_struct_field2_finish"]\nopaque a : Nat\n'
+        '@[rust_fun "core::result::{core::result::Result<@T, @E>}::is_ok"]\nopaque b : Nat\n')
+    dup = bump.now_in_aeneas(proj, ["SrcTranslated/FunsExternal.lean", "SrcTranslated/TypesExternal.lean"], up)
+    assert [(d["rust"], d["upstream"]) for d in dup] == [
+        ("alloc::vec::{alloc::vec::Vec<@T>}::is_empty", "added"),
+        ("core::fmt::{core::fmt::Formatter<'a>}::debug_struct_field2_finish", "changed")]
+    body = bump.pr_body(record() | {"now_in_aeneas": dup}, None)
+    assert "**Trusted models to update** (the bot never edits them): this Aeneas range starts modelling " \
+           "`alloc::vec::{alloc::vec::Vec<@T>}::is_empty`, so the local copy in `SrcTranslated/FunsExternal.lean` " \
+           "should go; it changes its model of" in body
+    assert bump.now_in_aeneas(proj, ["SrcTranslated/FunsExternal.lean"], {}) == []
