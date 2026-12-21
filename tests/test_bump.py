@@ -5,6 +5,7 @@ real run (docs/CLI.md, "Bump Aeneas")."""
 from __future__ import annotations
 
 import json
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -445,6 +446,48 @@ def test_a_baif_library_is_required_from_its_repaired_local_commit(tmp_path):
         proj = project_with(tmp_path / f"c-{lib.record['outcome']}", "lakefile.lean", DALEK_LAKEFILE)
         assert b3.move_dependency(dep, facts, proj) is False and b3.record["outcome"] == "dependency-behind"
         assert (proj / "lakefile.lean").read_text() == DALEK_LAKEFILE
+
+
+def test_a_library_already_on_the_new_lean_is_required_at_its_current_commit(tmp_path):
+    """Scheduled run 50716333242 (2026-12-21): elliptic-curve's own bump had merged, so its bump had
+    nothing to commit, stopped, and held dalek back as `dependency-behind`. An up-to-date library is
+    required at its current commit, from its own repo (not the run's local copy)."""
+    facts = {**FACTS, "lean": LEAN_NEW}
+    dep = {"package": "EllipticCurve", "target": "elliptic-curve"}
+    b = bare_bump(tmp_path / "a")
+    b.libraries = {"EllipticCurve": library_bump(tmp_path, "up-to-date")}
+    proj = project_with(tmp_path / "a", "lakefile.lean", DALEK_LAKEFILE)
+    assert b.move_dependency(dep, facts, proj) is True and b.record.get("outcome") != "dependency-behind"
+    spec = bump.require_spec((proj / "lakefile.lean").read_text(), "EllipticCurve", lean=True)
+    assert spec == {"git": "https://github.com/Beneficial-AI-Foundation/elliptic-curve.git", "rev": "b" * 40}
+    body = bump.pr_body(record() | {"moved": b.record["moved"]}, None)
+    assert "| `EllipticCurve` | `4015c7c` | `bbbbbbb` | BAIF library (`elliptic-curve`), already on the " \
+           "release's Lean and Mathlib: its current commit |" in body
+    assert "local copy" not in body
+
+
+def test_a_library_with_nothing_to_commit_is_up_to_date_not_failed(tmp_path, monkeypatch):
+    """bump_library on a library already on the release's Lean and Mathlib: no commit, no build."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "lean-toolchain").write_text(LEAN_NEW + "\n")
+    (lib / "lakefile.lean").write_text('import Lake\nopen Lake DSL\n\nrequire mathlib from git '
+                                       '"https://github.com/leanprover-community/mathlib4.git"\n  @ "v4.36.0"\n')
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"]):
+        subprocess.run(["git", "-C", str(lib), *args], check=True)
+    head = bump.git(lib, "rev-parse", "HEAD")
+    b = bump.Bump.__new__(bump.Bump)
+    b.target, b.clone, b.base, b.work, b.out, b.lean_root, b.log = "elliptic-curve", lib, "HEAD", tmp_path / "w", tmp_path / "o", "", tmp_path / "log"
+    b.out.mkdir()
+    b.record, b.cfg = {"steps": []}, {"lean": {}}
+    b.env = lambda: None
+    ran = []
+    real_sh = bump.sh
+    monkeypatch.setattr(bump, "sh", lambda args, cwd, log, env=None, **k:
+                        {"rc": 0, "ok": True, "seconds": 0} if args[0] == "lake" and not ran.append(args) else real_sh(args, cwd, log, env, **k))
+    assert b.bump_library({**FACTS, "lean": LEAN_NEW, "mathlib": "v4.36.0"}) is True
+    assert b.record["outcome"] == "up-to-date" and b.record["bump_commit"] == head
+    assert [a[:2] for a in ran] == [["lake", "update"]]  # no cache, no build
 
 
 def test_a_library_bump_reads_as_its_own_row_and_pr():
