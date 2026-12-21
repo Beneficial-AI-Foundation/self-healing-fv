@@ -6,7 +6,7 @@ Guidance for coding agents working in this repo (Claude Code, Codex CLI, Factory
 
 A CI bot for verified Rust (Rust → Charon/Aeneas → Lean). After a Rust, Aeneas, or Lean/Mathlib change breaks proofs, the bot first tries fixed edits without a model (the sweep), then an AI agent repairs the remaining proofs. A repair is accepted only if the model-free gate passes: no theorem statement changed, no new `axiom` or `sorry`, a clean rebuild, and a kernel re-check. Otherwise the bot escalates to a human with evidence. It never decides on its own whether a changed spec is acceptable. On a live PR the gate holds the bot's edits to the PR as written; the PR's own spec and trust changes are listed by the audit and not judged (`docs/DESIGN.md` §4.9).
 
-The prototype replays historical cases locally and writes a report; it opens no PRs. It can also run on a live change (base and head commits, e.g. an open PR), and `.github/workflows/live.yml` does so silently on the targets' failing PRs, posting nothing. `.github/workflows/pr-repair.yml` is the reusable workflow a target repo can call on its own PRs; it writes a Repair section into the PR's comment (in shadow mode on libsignal-verify since 2026-11-03).
+The prototype replays historical cases locally and writes a report; it opens no PRs. It can also run on a live change (base and head commits, e.g. an open PR), and `.github/workflows/live.yml` does so silently on the targets' failing PRs, posting nothing. `.github/workflows/pr-repair.yml` is the reusable workflow a target repo can call on its own PRs; it writes a Repair section into the PR's comment (in shadow mode on libsignal-verify since 2026-11-03 and SPQR since 2026-11-16). `.github/workflows/toolchain-bump.yml` is the weekly Aeneas update (Mondays, scheduled since 2026-12-21): it bumps each target's pin on a branch, repairs, and comments on a tracking issue; it opens no PRs.
 
 ## Docs
 
@@ -14,9 +14,11 @@ The prototype replays historical cases locally and writes a report; it opens no 
 |---|---|
 | `docs/OVERVIEW.md` | The approach and the checks, in plain words |
 | `docs/RESULTS.md` | Headline results so far, each linked to its source; update it when a result changes |
+| `docs/ONBOARDING.md` | Adding a target repo: mining entry, target config, federation rule, caller workflow, first-run debugging, what to do with each comment |
+| `docs/CONFIG.md` | Every target config key: type, default, which code reads it, what breaks if wrong |
 | `docs/CLI.md` | Running `shfv` and `gate`: options, output, troubleshooting |
 | `docs/REPORT.md` | The `report.json` fields and exit codes, for tools that call `shfv` |
-| `docs/ACTIONS.md` | Replaying a case on GitHub Actions (manual dispatch), and the silent live runs on open PRs |
+| `docs/ACTIONS.md` | The workflows: the PR bot a target calls (`pr-repair.yml`), the weekly Aeneas update, keyless model access, manual replays and the silent live runs |
 | `docs/DESIGN.md` | The design and its reasons. Read it before changing architecture. |
 | `data/README.md` | The mined and replayed cases |
 | `docs/reviews/`, `docs/experiments/` | Design reviews with triage; one-off experiments |

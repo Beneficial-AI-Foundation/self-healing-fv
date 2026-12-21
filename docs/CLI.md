@@ -2,7 +2,7 @@
 
 This guide shows how to replay a historical proof break through the self-healing pipeline. In a replay, an agent repairs the broken proofs, the gate checks the repair, and you get the report the bot would post on the PR. It also shows how to use the gate on its own. For why the pipeline works this way, see [DESIGN.md](DESIGN.md).
 
-The prototype runs **historical replays on your machine**, or one replay at a time on a GitHub-hosted runner ([ACTIONS.md](ACTIONS.md)). It posts nothing anywhere.
+From the command line it runs **historical replays**, **live changes** (a base and a head, e.g. an open PR) and **Aeneas bumps** on your machine; none of these posts anything. On GitHub Actions the same commands run the PR bot that target repos call, the weekly Aeneas update, and dispatched replays ([ACTIONS.md](ACTIONS.md)); there, `shfv comment` and the update's `publish` job post the results. Adding a repo: [ONBOARDING.md](ONBOARDING.md).
 
 ## 1. Setup
 
@@ -27,6 +27,17 @@ uv run pytest            # about 2 minutes; builds a small Lean project, checks 
 If both pass, the Lean toolchain, the gate and the pipeline work on your machine. `doctor` checks the target config's agent adapter (`--agent codex` for another), and the MCP server only for the `lsp` tool profile. It does not check that the agent's CLI is logged in, because that would spend tokens: run `claude` once interactively (or `codex login`) if unsure. A passing check prints one line. A failed one also prints, indented, the last 20 lines of the command's stderr (its stdout if stderr is empty), since the cause often follows a warning.
 
 The replay workspaces live in `~/baif/shfv-work/`, or under `$SHFV_WORK` if you set it. Keep them outside this repo and outside the target clones: an agent that searches upward from its workspace would otherwise find this repo's docs and earlier run records (DESIGN.md §8.5). `doctor` warns if the workspaces or the run records (`--runs`) sit inside this repo or a clone. The first run of a case builds them: it fetches the Mathlib cache and builds the base, broken and fixed states, which takes a few minutes. Later runs reuse them. Workspaces made before 2026-10-28 are under `work/` in this repo; set `SHFV_WORK` to that folder to reuse them.
+
+Environment variables the tools read:
+
+| Variable | Read by | What it does |
+|---|---|---|
+| `SHFV_WORK` | `shfv repair`, `bump`, replays | Where workspaces go (default `~/baif/shfv-work`) |
+| `SHFV_CACHE` | the gate (G5) | Where `lean4checker` builds are cached (default `~/.cache/self-healing-fv`) |
+| `ANTHROPIC_API_KEY`, `CODEX_API_KEY` | `--auth api-key` | The adapter's key, handed to the agent only |
+| `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`; optional `ANTHROPIC_WORKSPACE_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` | `--auth wif`/`auto` | Keyless access (ACTIONS.md); `ANTHROPIC_IDENTITY_TOKEN_FILE` is set by `shfv bump` for the repairs it runs |
+| `GITHUB_TOKEN` or `GH_TOKEN` | `live-select`, `comment`, `collect`, `bump` | GitHub API reads (and the comment's write) |
+| `GITHUB_REPOSITORY` | `live-select` | Default `--self-repo`, the repo whose artifacts mark heads already run |
 
 ## 2. Pick a case
 
@@ -74,7 +85,7 @@ What happens:
 
    The agent ends with a structured diagnosis (outcome, failure scope, whether it suspects the statement). It is advisory and never decides anything. A theorem whose broken dependency was not repaired is not attempted (`blocked-on`).
 5. **Gate.** The candidate goes through the gate (section 6), on a fresh clean build with a kernel replay. The gate alone decides.
-6. **Report.** The pipeline writes the run record and the PR comment.
+6. **Report.** The pipeline writes the run record (`report.json`) and the full report (`report.md`); the PR comment is a short form of it (section 4).
 
 A typical run takes 10–20 minutes. Most of that is building and fingerprinting the whole project. The agent itself took between half a minute and a few minutes per theorem on the cases so far.
 
@@ -88,15 +99,15 @@ A typical run takes 10–20 minutes. Most of that is building and fingerprinting
 | `--attempt-anyway` | Run the agent even on theorems whose statement no longer type-checks. This is for demos, to show that the bot will not change the statement. |
 | `--no-agent` | Run the no-model sweep only. A theorem it does not repair is not attempted, so no model is called and no key is needed. The run id ends in `no-model` instead of the model's name. |
 | `--auth api-key` | Run the agent on an API key instead of its harness's login (CI). Each adapter names its key variable (`ANTHROPIC_API_KEY` for `claude-code`, `CODEX_API_KEY` for `codex`). The key is handed to the agent alone, not to builds or the gate. On Linux, `claude-code` then needs bubblewrap (`apt-get install bubblewrap`) to keep the key out of the commands it runs. |
-| `--auth wif` | Keyless, on GitHub Actions, for adapters that declare it (`keyless` in `shfv/agents/`; today `claude-code`, through a Claude Console federation rule: ACTIONS.md "Keyless model access"). For `claude-code` it needs `ANTHROPIC_FEDERATION_RULE_ID` and `ANTHROPIC_ORGANIZATION_ID` (plus `ANTHROPIC_WORKSPACE_ID`, optional `ANTHROPIC_SERVICE_ACCOUNT_ID`) and a job with `id-token: write`. shfv keeps a fresh GitHub token in a private file for the whole run, and stops with an error if it can't get one. No model call is made to check the rule: a rule that refuses the job fails the agent's first call. |
-| `--auth auto` | `wif` if the adapter's WIF variables are set (then exactly as `wif`, never falling back to the key), else `api-key`, else an error. |
+| `--auth wif` | Keyless, on GitHub Actions, for adapters that declare it (`keyless` in `shfv/agents/`; today `claude-code`, through a Claude Console federation rule: ACTIONS.md "Keyless model access"). For `claude-code` it needs `ANTHROPIC_FEDERATION_RULE_ID` and `ANTHROPIC_ORGANIZATION_ID` (optional: `ANTHROPIC_WORKSPACE_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`) and a job with `id-token: write`. shfv keeps a fresh GitHub token in a private file for the whole run, and stops with an error if it can't get one. No model call is made to check the rule: a rule that refuses the job fails the agent's first call. |
+| `--auth auto` | `wif` if the adapter's WIF variables are set (then exactly as `wif`, never falling back to the key), else `api-key`, else an error. (The `--help` text's "when configured and working" overstates: a configured WIF that fails is an error.) No workflow uses `auto`. |
 | `--per-run-usd N`, `--per-run-minutes N` | Override the target config's per-run caps for this run. The report records the override. |
 | `--allow-unenforced-caps` | Run an adapter that cannot enforce a configured cap instead of refusing (section 7: Codex has no turn cap and no dollar cap within a session; the shipped target configs turn those off for Codex, so you need this only when a config sets one). The terminal warns, and the report's Agent row names the caps that were not enforced. |
 | `--keep` | Keep the candidate and gate workspaces under `<work>/<case>/run-<run id>/` for inspection. They are deleted by default. |
 | `--agent NAME` | The agent adapter. Default: the target config's `[agent].adapter` (`claude-code`). |
 | `--audit-focus TEXT` | Show the audit's before/after first for declarations whose name contains `TEXT` (e.g. `clamped`). |
 | `--config PATH` | The *target config*: a TOML file describing the repo being repaired (section 7). Default: `targets/<repo>.toml`, from the case id. |
-| `--repo PATH` | The local clone of the target repo. Default: `~/baif/<repo name>`. |
+| `--repo PATH` | The local clone of the target repo. Default: `~/baif/<repo name>`. With `--base`/`--head`, `--target` defaults to the config whose `github` is this clone's origin, so pass `--repo` (or `--target`). |
 | `--replay-record PATH` | Use this replay record instead of `data/replay/<repo>/<sha8>.json`. |
 | `--work PATH` | Where the replay workspaces and build products live. Default: `$SHFV_WORK`, else `~/baif/shfv-work/`. |
 | `--runs PATH` | Where reports are written: `<runs>/<case>/<run id>/`. Default: `runs/`. |
@@ -149,7 +160,7 @@ uv run shfv repair --target dalek-lean-verify --base origin/master --head FETCH_
 
 ### Bump Aeneas
 
-`shfv bump` makes the change itself, then runs the live path on it (DESIGN.md §9.7). It needs a `[bump]` section in the target config (SPQR and libsignal-verify have one), the target's own extraction prerequisites (Node, `rustup`, and for SPQR and libsignal-verify `protoc`; `PROTOC=<path>` works), and a clone of the target:
+`shfv bump` makes the change itself, then runs the live path on it (DESIGN.md §9.7). It needs a `[bump]` section in the target config (SPQR, libsignal-verify, curve25519-dalek, and elliptic-curve as a library; CONFIG.md section 10), the target's own extraction prerequisites (Node, `rustup`, and for SPQR and libsignal-verify `protoc`; `PROTOC=<path>` works), and a clone of the target:
 
 ```
 GH_TOKEN=$(gh auth token) uv run shfv bump --target spqr --repo <clone> --check      # detect only
@@ -163,11 +174,12 @@ uv run shfv bump-comment runs/bump/*/bump.json > issue-comment.md               
 - `[[bump.dependencies]]` move first: a BAIF library (`target`, e.g. elliptic-curve for dalek) is bumped and repaired in its own clone under `--work`, also with `--no-repair`; an outside one (`lean_tag`, e.g. VCVio) moves to its tag for the new Lean. Each library gets its own `pr-body.md` under `<out>/deps/<target>/` and a row in `issue-comment.md`.
 - dalek (`--target curve25519-dalek`) needs a clone of upstream `dalek-cryptography/curve25519-dalek`, and on macOS GNU sed first on PATH (`PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"`).
 - If Mathlib stays on the old Lean after `lake update aeneas` (a dependency the target pins itself holds it back), the run stops as `dependency-behind`, and the PR body lists the packages to move first.
+- `bump.json`'s `outcome` is one of `up-to-date`, `built` (nothing broke), `broken` (then repaired), `extraction-failed` (the target's extract command failed), `setup-failed` (a missing tool, an install or `lake update` failure) or `dependency-behind`. `shfv bump` exits 0 for the first three, whatever the repair's verdict, and 1 for the others. Fields: [REPORT.md](REPORT.md) section 11.
 - `--to <tag>` bumps to a given release; `--no-repair` stops after the build; `--no-agent` runs the repair's sweep only.
 
 ## 4. Read the report
 
-`report.md` is the full report. On a target's PR it goes to the workflow run's summary page, and the PR comment is a short form of it (`shfv comment`, [ACTIONS.md](ACTIONS.md)); preview that with `shfv comment report.json --print …`. It is written for a reviewer who has not read the design, and it opens with one of five verdicts:
+`report.md` is the full report. On a target's PR it goes to the workflow run's summary page, and the PR comment is a short form of it (`shfv comment`, [ACTIONS.md](ACTIONS.md)); preview that with `shfv comment report.json --print …`. It is written for a reviewer who has not read the design, and it opens with one of six verdicts:
 
 | Verdict | Meaning |
 |---|---|
@@ -176,6 +188,7 @@ uv run shfv bump-comment runs/bump/*/bump.json > issue-comment.md               
 | 🟡 **passed every check that ran** (`passed-without-kernel-replay`) | Every broken proof was repaired and every gate check that ran passed, but the kernel replay (G5) did not run. Not accepted. |
 | ⚠️ **needs a human** (`escalated`) | At least one theorem was not repaired. The report says why for each one. |
 | ⛔ **failed** | The run itself failed (setup, build environment, or gate unavailable). It says nothing about the proofs. |
+| ✅ **nothing to repair** (`no-break`, live only) | The head builds: nothing broke here (a flaky CI failure, or one fixed since). |
 
 Within ⚠️, the headline says what stopped the run when that is not a proof: a Lake dependency that does not build ("Stopped at a dependency", with its pinned commit and a link to the failing file), errors outside theorem proofs, an ineligible case ("Not attempted"), a protected file that no longer builds (named as a copy of upstream code when the target config's `[[copies]]` says so, section 7), or statements that no longer type-check. An escalated statement or definition also says what waits on it: the modules that cannot be built until it is fixed, the declarations whose source names it, and how many declarations of the base depend on it.
 
@@ -189,6 +202,8 @@ Per theorem, the outcome is one of:
 | `proof-hard` | No accepted repair within the budget. The reason is given: the agent gave up, a cap was reached, or the file did not build. |
 | `gate-rejected` | The agent repaired it, but the gate rejected the candidate. The reason quotes the gate's violation and says whether it was about this repair or about the candidate as a whole (one bad repair rejects all). |
 | `example-fails` | (An escalation.) An `example` whose proof fails. The bot repairs named theorems only. |
+| `added-by-pr` | (An escalation, live.) A theorem the PR itself added, whose proof fails. It has no base version to hold a repair to. |
+| `extraction-setup` | (An escalation, live.) The extracted code does not build at the head; one entry per file. Fix the extraction first. |
 | `blocked-on` | Waits on another theorem that must be fixed first, or the case is ineligible (the report's headline then says "Not attempted" and why, and lists these theorems once). |
 | `infrastructure-failure` | The agent or build environment failed before saying anything about the theorem. |
 | `gate-unavailable` | The gate could not decide (see section 6). Nothing is accepted, and nothing is held against the repair. |
@@ -198,7 +213,7 @@ Per theorem, the outcome is one of:
 The target repos already carry some trust that predates any change: lemmas still proved by `sorry`, and proofs by native code (`native_decide`, `bv_decide`). The gate accepts a repair near them only if it adds nothing to that trust, and then marks the acceptance with a flag. Each flag shows up in three places:
 - a 🏷️ paragraph under the report's verdict;
 - the CLI's last line, e.g. `ACCEPTED · repaired 6 (inherited sorry 5)`;
-- `report.json`, under `gate.inherited_sorry`, `gate.kernel_replay_incomplete` and `gate.native_code`.
+- `report.json`, under `gate.inherited_sorry`, `gate.kernel_replay_incomplete`, `gate.native_code` and, on live runs, `gate.axioms_beyond_base_version` (a repair that rests on an axiom the PR added; section 6).
 
 Count results both ways: all accepted, and accepted with no flag. DESIGN.md §4.3 (*Flagged acceptances*) has the precise rules.
 
@@ -224,7 +239,7 @@ runs/<repo>-<sha8>/
   <run id>/                  one directory per run, never overwritten, e.g. 20261023T081950Z-claude-opus-5-5,
                              or <time>-no-model when no model was called (the sweep did it all, or nothing
                              was attempted)
-    report.md                the PR comment
+    report.md                the full report (the PR comment is a short form of it)
     report.json              the run record: provenance (below), inputs, every attempt (model, tokens,
                              cost, turns, time), gate verdict, outcomes, timings
     attempts/NN-<theorem>[-attemptN]/   one per agent attempt
@@ -307,6 +322,7 @@ uv run gate compare  --config $CFG --base B.json --broken K.json --candidate C.j
 | `accepted` | Every check passed, G5 included, and every broken theorem is repaired. |
 | `partially-accepted` | `--acceptance component` only (what `shfv repair` uses): every check passed, G5 included, on the candidate as a whole, and the theorems in `accepted_theorems` are accepted; others stay stubbed, or are in modules that cannot be built yet (`excluded`). Exit status 3. |
 | `rejected` | A check failed, the case is ineligible (a frozen declaration is missing from the stubbed broken state), a broken theorem is still unrepaired (complete-case acceptance, the default), or nothing was accepted (component). |
+| `passed-without-kernel-replay` | Every check that ran passed, but the kernel replay (G5) did not run. Not accepted; exit status 1. |
 | `gate-unavailable` | The gate could not decide, so it does not. |
 
 **The gate fails closed.** Before any check counts, it checks its inputs. The verdict is `gate-unavailable` unless:
@@ -336,7 +352,7 @@ The audit is also a gate command: `gate audit --config T.toml --base B.json --he
 
 ## 7. Configuration and budgets
 
-A target repo is described by `targets/<repo>.toml`: `dalek-lean-verify`, `spqr`, `symcrypt` and `libsignal-verify` so far. `shfv doctor --config targets/<repo>.toml --repo PATH` checks the setup for one of them.
+A target repo is described by `targets/<repo>.toml`: `curve25519-dalek`, `dalek-lean-verify`, `elliptic-curve`, `libsignal-verify`, `spqr` and `symcrypt` so far. Every key, with its default and what reads it, is in [CONFIG.md](CONFIG.md); adding a repo is [ONBOARDING.md](ONBOARDING.md). `shfv doctor --config targets/<repo>.toml --repo PATH` checks the setup for one of them.
 
 `doctor` also checks the config's **layout** against the clone. Every tracked `.lean` file in the Lake project gets one class: audited (under `source_roots`, or a root module's file), trusted model, extracted, build config, unclassified, or ignored (outside the libraries the root modules import: scripts, tests, other `lean_lib`s). Modules are looked up where the gate looks them up (`lake env`, then `[lean] src_dirs`), and Lake is asked only if the dependencies are already fetched. Files listed in `[lean] check_modules` get their own class, check modules. A ✗ means the gate would refuse the tree: a root module has no file, one top-level name sits in two source directories, or a listed check module has no file or is imported by a root module. A ⚠ is a heuristic warning, never a failure:
 - an unclassified file that a root module imports, or that sits in a library's `srcDir` or namespace;
@@ -404,13 +420,13 @@ workspace; MCP runs outside that command sandbox. See
 | `✗ lake: missing or failing` in `doctor`, with `warning: could not canonicalize path '…/.elan/toolchains'` | elan's default toolchain is not installed, and installing it on first use failed; the lines under the warning say why (often a failed download). Install it and rerun: `elan toolchain install <toolchain>` (e.g. the target's `lean-toolchain`), then `elan default <toolchain>`. |
 | `cannot enforce the turn cap …` at start | The target config sets a cap the adapter (e.g. `codex`) cannot enforce. Turn it off under `[budget.<adapter>]` (section 7), or pass `--allow-unenforced-caps` to run anyway; the report says which caps were not enforced. |
 | Laptop busy during a run | Lower `lean_num_threads` in the target config. |
-| Disk filling up | Delete old `<work>/<case>/run-*` directories (only present with `--keep`). The replay workspaces can be rebuilt. |
+| Disk filling up | Delete old `<work>/<case>/run-*` directories: each run leaves one (context, patches, logs); `--keep` also keeps the candidate and gate copies, which are the large part. The replay workspaces can be rebuilt. |
 | A case you ran before rebuilds from scratch | Its workspaces are in the old `work/` folder in this repo. Set `SHFV_WORK` to that folder, or move it to `~/baif/shfv-work/`. On macOS, `cp -cR base broken fixed logs snapshots ~/baif/shfv-work/<case>/` (run inside `work/<case>/`, after `mkdir ~/baif/shfv-work/<case>`) makes a copy-on-write clone in seconds that takes no extra disk, and leaves the old `run-*` folders behind. A rebuild clones Aeneas and fetches the Mathlib cache, which can stall on a slow network. |
 
 ## 9. Limits of this prototype
 
-- **Replays, and silent live runs.** Target configs exist for curve25519-dalek-lean-verify, SparsePostQuantumRatchet-verify (SPQR) and SymCrypt, on the toolchains of the replayed cases. Live runs (section 3) only write reports; nothing is posted.
-- **Kernel replay stops at native code.** Modules with `native_decide` or `bv_decide` proofs are only partly re-checked by G5, and such acceptances are flagged (section 4). A complete re-check is V1 (DESIGN.md §11, question 21). Live CI in the target repos is V1 (DESIGN.md §9); the prototype replays one case at a time on Actions, and runs silently on open PRs from this repo ([ACTIONS.md](ACTIONS.md)).
+- **Shadow mode.** Target configs exist for curve25519-dalek (upstream), curve25519-dalek-lean-verify, elliptic-curve, libsignal-verify, SPQR and SymCrypt. On a target's PRs the bot only comments (libsignal-verify and SPQR call it, ACTIONS.md); it never pushes, and the weekly Aeneas update does not open PRs yet.
+- **Kernel replay stops at native code.** Modules with `native_decide` or `bv_decide` proofs are only partly re-checked by G5, and such acceptances are flagged (section 4). A complete re-check is V1 (DESIGN.md §11, question 21). Live CI in the target repos runs in shadow mode (comments only); see [ACTIONS.md](ACTIONS.md).
 - **Agent adapters:** Claude Code and Codex CLI; Codex's budget and isolation limits are described above.
 - **One bad repair rejects all.** Under component acceptance (DESIGN.md §4.3) each repaired theorem is accepted on its own, but the gate judges the candidate as a whole: one rejected repair costs the others too (DESIGN.md §11, question 22).
 - **Not built yet:** the sandbox and metering proxy for the agent (DESIGN.md §3.4, §9.5). Until then the cost caps are the agent harness's own enforcement (Claude Code has one, Codex none) plus the pipeline's accounting between attempts, not a hard limit, and nothing stops an agent from reading outside its workspace: the tripwire (section 4) only detects it.
