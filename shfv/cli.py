@@ -273,8 +273,8 @@ def main(argv: list[str] | None = None) -> int:
                         "not to builds or the gate (CI, DESIGN.md §9.3); wif, keyless Workload Identity "
                         "Federation from GitHub Actions (ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, "
                         "optional ANTHROPIC_WORKSPACE_ID and ANTHROPIC_SERVICE_ACCOUNT_ID, and a job with "
-                        "id-token: write; claude-code only); or auto: wif when configured and working, else "
-                        "the API key")
+                        "id-token: write; claude-code only); or auto: wif when its variables are set (a failure "
+                        "is then an error, never a fall back to the key), else the API key")
     r.add_argument("--allow-unenforced-caps", action="store_true",
                    help="run an adapter that cannot enforce a configured turn or dollar cap (e.g. codex) instead of "
                         "refusing; the report records which caps were not enforced")
