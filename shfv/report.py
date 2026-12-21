@@ -185,6 +185,12 @@ def copy_advice(e: dict) -> str:
     pkg = c.get("package") or "upstream"
     src = f"{pkg} at `{short_pin(pkg, c['rev'])}`" if c.get("rev") else pkg
     what = f"[the upstream file]({c['url']})" if c.get("url") else "the upstream file"
+    if ch := c.get("upstream_change"):
+        # Often a copy needs only upstream's own change on that line (SPQR PR 855: one argument).
+        return (f"It is a repo-local copy of {c.get('upstream') or 'upstream code'} (`{c['path']}`). Upstream "
+                f"changed the same call: `{ch['old']}` became `{ch['new']}` in {what} ({src}). Making the "
+                f"same change in the copy may be enough; otherwise re-copy it and re-apply the local changes"
+                f"{' (' + c['note'] + ')' if c.get('note') else ''}.")
     return (f"It is a repo-local copy of {c.get('upstream') or 'upstream code'} (`{c['path']}`): re-copy it from "
             f"{what} ({src}), re-apply the local changes{' (' + c['note'] + ')' if c.get('note') else ''}, and re-run.")
 
