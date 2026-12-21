@@ -1,6 +1,6 @@
 # Results so far
 
-As of 2026-10-28; newest numbers from tool commit `ab55672` (§6). Each section names the tool commit its numbers come from and links its source.
+Sections 1–7 (replays) as of 2026-11-03; sections 8–9 (live PRs and the weekly Aeneas update) as of 2026-12-21. Each section names its source: the tool commit, a run, or a data file.
 
 This page holds the headline numbers and is updated as results come in. The method is [DESIGN.md §8](DESIGN.md#8-evaluation). The dated experiments in [experiments/](experiments/) and the reports in [examples/reports](examples/reports/README.md) have the full tables and caveats. Every case below ran once per configuration, so none of these numbers has a variance estimate.
 
@@ -79,3 +79,22 @@ Component acceptance ([DESIGN.md §4.3](DESIGN.md#43-checks)): each repaired pro
 
 - **libsignal-verify, Lean 4.31 → 4.35 with Aeneas `de16f3c` (a local dry run of the upcoming bump, live mode).** Before, the bot escalated the whole case for $0: 17 Protocols statements and definitions no longer type-check against VCVio v4.35.0, and no proof was attempted. Now it escalates those 17, leaves out the 28 modules (356 declarations) they stop from building, and repairs both broken proofs (`extend_from_slice_spec`, `deriveKeysTotal`). The gate accepts both, with no flag: `partially-accepted`, 470 frozen declarations unchanged, kernel replay of both changed modules. $0.76, 5m20s. The 44-line patch applies to the head as committed.
 - **Complete acceptance is unchanged.** Dalek PR 278 replayed with the new rule: accepted, 6 of 6, the same 5 inherited-`sorry` flags as on 2026-10-27, $1.03.
+
+## 8. Shadow mode on live PRs
+
+Source: [data/live/SUMMARY.md](../data/live/SUMMARY.md), written by `shfv collect` from the callers' runs ([ACTIONS.md](ACTIONS.md), "Telemetry"). Collected through 2026-12-03; later runs are not collected yet.
+
+- **libsignal-verify** (since 2026-11-03): 815 runs of its caller, 7 of them bot runs, all on one PR (PR 51, a Lean 4.31 → 4.35 and Aeneas update). The others found nothing to do, mostly because the Lean build had not failed. In order: `gate-unavailable` (33 proofs broken), a crash, `partially-accepted` (28 of 33 repaired), escalated (5 broken, 0 repaired), `no-break`, accepted (25 of 25), `no-break`. $30.55 in all.
+- **SPQR** (since 2026-11-16): 52 runs of its caller, no PR qualified.
+- One PR is not a sample: these runs show the workflow works end to end on a real repo, not how often the bot helps.
+
+## 9. The weekly Aeneas update
+
+Sources: the runs linked below, and the tracking issue [issue 65](https://github.com/Beneficial-AI-Foundation/self-healing-fv/issues/65).
+
+- **Before the schedule (manual runs).** [Run 48481364507](https://github.com/Beneficial-AI-Foundation/self-healing-fv/actions/runs/48481364507) (2026-12-10): elliptic-curve bumped first, 3 of 3 repairs accepted ($0.67), then curve25519-dalek extracted and built. [Run 49765370356](https://github.com/Beneficial-AI-Foundation/self-healing-fv/actions/runs/49765370356) (2026-12-16): dalek's own repair on, 8 of 8 broken theorems repaired and accepted, $1.44, 2 h 39 min.
+- **First scheduled run**, [run 50716333242](https://github.com/Beneficial-AI-Foundation/self-healing-fv/actions/runs/50716333242) (2026-12-21, Aeneas `nightly-2026.12.20-ab0f217`):
+  - **SPQR:** extraction ok; 1 proof and 1 definition broke. The bot repaired the proof, and its repair matched the fix in a manual bump to the same Aeneas commit exactly ([SPQR PR 855](https://github.com/Beneficial-AI-Foundation/SparsePostQuantumRatchet-verify/pull/855)). The definition is in SPQR's protected copy of Mathlib's header linter, so it escalated as `upstream-copy`; 398 modules wait on it and were not checked.
+  - **libsignal-verify:** its own extraction script failed on the new Charon output ([libsignal-verify issue 132](https://github.com/Beneficial-AI-Foundation/libsignal-verify/issues/132)). The bot stops there: extraction is the target's job.
+  - **curve25519-dalek:** stopped as `dependency-behind` before extracting, because elliptic-curve was already on the new Lean and the run treated that as a failure. Fixed in PR 68 (merged the same day).
+

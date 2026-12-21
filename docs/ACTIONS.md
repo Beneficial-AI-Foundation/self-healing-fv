@@ -1,10 +1,24 @@
-# Running a replay on GitHub Actions
+# The bot on GitHub Actions
 
-The prototype's deployment step (DESIGN.md §2.3, §9; Linear SCI-1717): one historical case, replayed on a GitHub-hosted runner by [`.github/workflows/replay.yml`](../.github/workflows/replay.yml), with the run record uploaded as an artifact. It is the same `shfv repair` as on a laptop ([CLI.md](CLI.md)), so a run here measures what the runner can do: Lean and Mathlib setup, disk, memory, and the time of the clean rebuild (G3) and kernel replay (G5).
+The workflows in [`.github/workflows/`](../.github/workflows/) (DESIGN.md §9; Linear SCI-1717):
 
-The workflow runs only when someone dispatches it by hand, or when [`live.yml`](../.github/workflows/live.yml) calls it for a live change (section "Live runs" below). It never runs on pull requests, posts nothing, and holds no GitHub write token.
+| Workflow | Runs | Where it runs today | Section |
+|---|---|---|---|
+| `pr-repair.yml` | called by a target repo's `self-heal.yml` on its PRs | libsignal-verify (since 2026-11-03) and SPQR (since 2026-11-16) | "Self-heal on a target's own PRs" |
+| `toolchain-bump.yml` | weekly, Monday 02:41 UTC, and on dispatch | every target with `[bump]`: SPQR, libsignal-verify, curve25519-dalek (elliptic-curve first) | "Aeneas updates" |
+| `replay.yml` | dispatched by hand; also called by the two above and by `live.yml` | this repo | "Dispatch" |
+| `live.yml` | dispatched by hand (the cron is parked) | this repo, silent | "Live runs (silent)" |
+| `gate-review.yml` | on this repo's PRs that change the gate | this repo | "Codex review of gate PRs" |
 
-## Dispatch
+To add a repo, follow [ONBOARDING.md](ONBOARDING.md); every target config key is in [CONFIG.md](CONFIG.md). Model access is the next topic for every workflow that runs the agent: "Keyless model access (WIF)".
+
+## Replays
+
+One historical case, replayed on a GitHub-hosted runner by [`.github/workflows/replay.yml`](../.github/workflows/replay.yml), with the run record uploaded as an artifact. It is the same `shfv repair` as on a laptop ([CLI.md](CLI.md)), so a run here measures what the runner can do: Lean and Mathlib setup, disk, memory, and the time of the clean rebuild (G3) and kernel replay (G5).
+
+Dispatched by hand, it runs in this repo, posts nothing, and holds no GitHub write token. Called by `pr-repair.yml`, the same job runs in the calling repo instead.
+
+### Dispatch
 
 From the repo's **Actions** tab → **replay** → **Run workflow**, or:
 
@@ -29,7 +43,7 @@ gh run download <run id> -R Beneficial-AI-Foundation/self-healing-fv     # fetch
 | `runner` | `ubuntu-latest` | Runner label. A dalek replay needs the larger runner `self-healing-fv` (8 cores, 32 GB, 300 GB SSD; see Pilot results) |
 | `upload_transcripts` | off | Also upload the agent's raw transcripts in the run record. Off by default because anyone can download a public repo's artifacts (see "What a run produces"). |
 
-The agent needs the repository secret `ANTHROPIC_API_KEY`. The dispatch fails at once if `agent` is on and the secret is missing. Set it without printing it, for example from the macOS Keychain:
+A dispatched replay's agent needs the repository secret `ANTHROPIC_API_KEY` (it has no WIF inputs). The dispatch fails at once if `agent` is on and the secret is missing. Set it without printing it, for example from the macOS Keychain:
 
 ```
 security find-generic-password -s anthropic-api-key -w | gh secret set ANTHROPIC_API_KEY -R Beneficial-AI-Foundation/self-healing-fv
@@ -62,7 +76,7 @@ The larger runner `self-healing-fv` stopped taking this repo's jobs after the re
 
 The `select` job's summary lists every open PR it looked at and the reason it was or was not run.
 
-**How each picked PR runs:** `live.yml` calls `replay.yml` with the target, the PR's base and head SHAs, and `refs/pull/<n>/head` to fetch (which also serves PRs from forks). One at a time (`max-parallel: 1`), and one `live` workflow at a time. Everything else is the replay job above: the same runner setup, bubblewrap, key handling, resource sampler and replay store cache (keyed on the head). By default the agent is on, with a $15 per-run cap and 300 minutes; the runner is the target's `[live] runner` (`self-healing-fv`, the 8-core runner).
+**How each picked PR runs:** `live.yml` calls `replay.yml` with the target, the PR's base and head SHAs, and `refs/pull/<n>/head` to fetch (which also serves PRs from forks). One at a time (`max-parallel: 1`), and one `live` workflow at a time. Everything else is the replay job above: the same runner setup, bubblewrap, key handling, resource sampler and replay store cache (keyed on the head). By default the agent is on, with a $15 per-run cap and 300 minutes; the runner is the target's `[live] runner`, with no input to override it. SPQR and dalek-lean-verify name `self-healing-fv`, the 8-core runner, which no longer takes this repo's jobs ("Aeneas updates" above): a dispatch on them waits in the queue until that is fixed or the config changes. libsignal-verify uses `ubuntu-latest`.
 
 **What it uploads:**
 - **`live-<target>-<head8>`**: the run record (`report.json`, `report.md`, each attempt's prompt; transcripts only with the `upload_transcripts` input). `report.md` is what shadow mode would post. The name is also the "already run" marker.
@@ -86,10 +100,11 @@ gh workflow run live.yml -R Beneficial-AI-Foundation/self-healing-fv -f agent=fa
 | `agent` | on | Off: the no-model sweep only |
 | `per_run_usd`, `per_run_minutes` | `15`, `300` | Per-run caps, as for a replay |
 | `max_runs` | `2` | PRs to run at most |
+| `upload_transcripts` | off | Also upload the agent's raw transcripts, as for a replay |
 
 ## Self-heal on a target's own PRs
 
-[`.github/workflows/pr-repair.yml`](../.github/workflows/pr-repair.yml) is the reusable workflow a target repo calls on its own PRs (DESIGN.md §9). Unlike `live.yml`, the run belongs to the target: its token, its `ANTHROPIC_API_KEY` secret, its caches and its artifacts. It is not running anywhere yet.
+[`.github/workflows/pr-repair.yml`](../.github/workflows/pr-repair.yml) is the reusable workflow a target repo calls on its own PRs (DESIGN.md §9). Unlike `live.yml`, the run belongs to the target: its token, its model access (a federation rule, or its key secret), its caches and its artifacts. It runs on libsignal-verify (since 2026-11-03) and SPQR (since 2026-11-16); both callers pin `16dac5d` and pass keyless-access inputs. Adding a repo: [ONBOARDING.md](ONBOARDING.md).
 
 **When it runs:** when the target's Lean workflow or its extraction workflow completes on a PR's head (`workflow_run` on both: either may finish last, and the run after the last one sees both results), and on manual dispatch with a PR number. The caller's `if` lets through only a failed (or timed-out) Lean run and a passed extraction run, so the trigger is visible in the target repo; `select` then checks both on the head. Every PR, no label. A new run for the same PR cancels the running one; the caller's concurrency is job-level, so a run its `if` skips cancels nothing.
 
@@ -169,7 +184,7 @@ jobs:
 
 To run without a stored key, pass the four `anthropic_*` inputs: "Keyless model access" below. The `id-token: write` line is needed either way once you pin a commit with keyless access: the repair job asks for it, and GitHub refuses to start a called job that asks for more than its caller grants. On its own it gives nothing: a GitHub token is worth something only to a federation rule that names your repo.
 
-`workflow_run` fires only from the workflow file on the default branch, so it acts once merged. A public repo can call only a public reusable workflow, so this repo must be public first; a private copy of a target in the org can call it now, if this repo's Settings → Actions → General → Access allows repositories in the organization, with a `SHFV_TOKEN` secret that can read this repo (for the checkouts).
+`workflow_run` fires only from the workflow file on the default branch, so it acts once merged. This repo is public (since 2026-11-02), so any repo can call `pr-repair.yml`; `SHFV_TOKEN` was needed only while it was private. The caller's pinned commit is also the commit whose `targets/<target>.toml` the bot reads: a config change reaches a target when its caller moves the pin.
 
 **For target owners: tell us about your own checks.** If your build targets include a file that checks the proofs (not just the statements) and that no proof file imports, such as curve25519-dalek's `ForHumans/AxiomCheck.lean` (a `#guard_msgs` over `#print axioms`), it fails whenever the bot stubs a proof. Unless it is listed in this repo's config for your target (`[lean] check_modules` in `targets/<target>.toml`), every run on your PRs ends in "couldn't check". When you add, rename or move such a file, tell the maintainers of this repo. We maintain the list; a listed check must still pass for a complete repair, and a stale entry makes the gate refuse to decide rather than accept. A check inside a module your proofs import needs no listing. What to list, what not, and the cost of listing: CLI.md section 7, "Check modules".
 
@@ -259,8 +274,8 @@ Instead of an `ANTHROPIC_API_KEY` secret, a workflow can reach Claude with no st
 
    | Field | Value |
    |---|---|
-   | Subject (`sub`) | `repo:<owner>@<owner id>/<repo>@<repo id>:ref:refs/heads/main` if your org uses immutable subjects; else `repo:<owner>/<repo>:ref:refs/heads/main` |
-   | Claims | `repository_id` = `<repo id>`, `ref` = `refs/heads/main` |
+   | Subject (`sub`) | `<sub_claim_prefix>:ref:refs/heads/main`, with `sub_claim_prefix` from `gh api repos/<owner>/<repo>/actions/oidc/customization/sub`. The form is per repo, not per org: newer repos use immutable IDs (`repo:<owner>@<owner id>/<repo>@<repo id>`, e.g. this repo, curve25519-dalek-u32, elliptic-curve), older ones the plain form (`repo:<owner>/<repo>`, SPQR and libsignal-verify). The wrong form is refused with a 401 at the token exchange. |
+   | Claims | `repository_id` = `<repo id>`, `ref` = `refs/heads/<default branch>` |
    | Condition | `claims.event_name in ["workflow_run", "workflow_dispatch"] && claims.job_workflow_ref.startsWith("Beneficial-AI-Foundation/self-healing-fv/.github/workflows/replay.yml@")` |
 
    `gh api repos/<owner>/<repo> --jq .id` gives the repo id. The model call happens in this repo's `replay.yml`, called by `pr-repair.yml`, so that is the `job_workflow_ref` your token carries. Each run logs the token's claims once (`wif: GitHub OIDC token claims: …`, never the token), and a refused exchange shows in the Console's history tab with the field that did not match.
@@ -295,7 +310,7 @@ Instead of an `ANTHROPIC_API_KEY` secret, a workflow can reach Claude with no st
 
 To go back from WIF to the key, remove the inputs (keep the secret until then, as a ready fallback).
 
-The scheduled Aeneas update (`toolchain-bump.yml`) does the same with repository variables `TOOLCHAIN_BUMP_ANTHROPIC_FEDERATION_RULE_ID`, `…_ORGANIZATION_ID`, `…_WORKSPACE_ID` and `…_SERVICE_ACCOUNT_ID`, else the `SHFV_ANTHROPIC_API_KEY` secret. Its rule matches this repo's `main`, `event_name` `schedule` or `workflow_dispatch`, and `workflow_ref` `Beneficial-AI-Foundation/self-healing-fv/.github/workflows/toolchain-bump.yml@refs/heads/main`.
+The scheduled Aeneas update (`toolchain-bump.yml`) does the same with repository variables `TOOLCHAIN_BUMP_ANTHROPIC_FEDERATION_RULE_ID`, `…_ORGANIZATION_ID`, `…_WORKSPACE_ID` and `…_SERVICE_ACCOUNT_ID`, else the `SHFV_ANTHROPIC_API_KEY` secret. That secret was deleted from this repo on 2026-12-16, so today the weekly run has no key to fall back to: if the rule refuses it, its repairs fail as infrastructure failures. Its rule matches this repo's `main`, `event_name` `schedule` or `workflow_dispatch`, and `workflow_ref` `Beneficial-AI-Foundation/self-healing-fv/.github/workflows/toolchain-bump.yml@refs/heads/main`.
 
 **How the token stays out of reach.** A GitHub token can be exchanged once, and lives about 5 minutes, so Claude Code (which reads the token file before each exchange) needs a fresh one every few minutes of a run of hours. `shfv repair` (or `shfv bump`, for every repair it runs) takes GitHub's token-minting credential (`ACTIONS_ID_TOKEN_REQUEST_*`) out of its environment first, so the target's builds, the gate and the agent never inherit it, and a thread rewrites a token file every 30 s in a private directory outside the workspace. The agent gets the IDs and the file's path, never a key (Claude Code lets a key silently win over WIF), and its Read and Edit tools are denied that directory. Not covered: a process of the same user can still read the credential from the bot's own process, as it could read a key today; the read sandbox of §9.3 is the fix for both. What a leaked token can do is bounded by its 10-minute life and the workspace's spend limit. The refresher is provider-neutral: an adapter declares the token audience and the variables its harness reads, so another harness with workload identity federation can be added in its adapter alone.
 
@@ -305,7 +320,7 @@ The single `replay` job has a read-only token, and the checkout does not keep it
 
 ## Why this repo and not a fork
 
-DESIGN.md first planned the pilot on a fork of the target repo. It runs here instead. A replay takes the target's history from a clone, so a fork would add nothing the run uses. A public fork would also need a credential to read this private repo, and would make the logs and transcripts public. The cost: private repos get the smaller standard runner (2 cores, about 7 GB of memory, versus 4 cores and 16 GB for public repos), so the runner limits measured here are conservative. In V1, the reusable workflow lives in this repo anyway (§9.1).
+DESIGN.md first planned the pilot on a fork of the target repo. It runs here instead. A replay takes the target's history from a clone, so a fork would add nothing the run uses. (Written while this repo was private: a fork would also have needed a credential to read it. The October pilot ran on the private-repo standard runner, 2 cores and about 7 GB; since 2026-11-02 the repo is public and gets 4 cores and 16 GB.) The reusable workflow lives in this repo (§9.1).
 
 ## Codex review of gate PRs
 

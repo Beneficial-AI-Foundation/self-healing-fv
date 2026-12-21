@@ -70,7 +70,7 @@ gate: mechanical checks on a clean rebuild
 
 Step by step:
 
-1. **Broken state.** The bot never runs Aeneas. In a historical replay, the broken state is the proofs from before the change plus the extracted code and pins from the change itself. Failing proofs are replaced by `sorry` round by round, so every break downstream is found, not just the first.
+1. **Broken state.** The repair never runs Aeneas itself (only the weekly update does, through the target's own scripts, before the repair). In a historical replay, the broken state is the proofs from before the change plus the extracted code and pins from the change itself. Failing proofs are replaced by `sorry` round by round, so every break downstream is found, not just the first.
 2. **Statement breaks escalate.** If a theorem's statement no longer type-checks, fixing it means writing a new statement. That is a spec decision, so the bot stops and shows the evidence. It never edits a statement.
 3. **Sweep.** Before any model, the bot reads the Lean error and tries one fixed edit: delete a leftover tactic when Lean says there are no goals left, raise `maxHeartbeats` on a timeout (this is shown in the report), or append a standard closer (`all_goals first | omega | simp_all | decide | rfl`) to unsolved goals.
 4. **Agent.** If the sweep fails, an agent gets the error and the rules: edit only this proof, add helper lemmas if needed, no `sorry`, no axioms. The prototype uses Claude Code with the Lean LSP tools. Each attempt must build and pass the scope check, or it is rolled back. A second attempt starts fresh and is told why the first failed. Budgets cap cost, time and turns per theorem and per run.
@@ -79,7 +79,12 @@ Step by step:
 
 Separately, an **audit** compares the statements before and after the triggering change itself. It must run even when nothing is broken: a PR that weakens a statement and fixes every proof is green, so a bot triggered by failures would never see it.
 
-The prototype runs historical replays on a laptop. It writes the report and opens no PRs.
+The same pipeline runs in three settings (section 7 says where it runs today):
+- **A historical replay** rebuilds a past break from repo history, on a laptop or on GitHub Actions, and writes the report the bot would have posted.
+- **A live PR**: the target repo calls the bot when a PR's Lean build fails. The broken state is the PR's head as committed, and the bot writes its result into one comment on the PR.
+- **The weekly Aeneas update** makes the change itself: it bumps the target's Aeneas pin on a branch, re-extracts with the target's own scripts, then repairs like a live PR and reports on a tracking issue.
+
+In all three, the bot pushes nothing and opens no PRs: a person applies the patch.
 
 **What we reuse:** the statement fingerprint `StmtCanon.lean` from Liao's [auto_verify_dalek](https://github.com/Beneficial-AI-Foundation/auto_verify_dalek); the Lean FRO's kernel re-checkers [`lean4checker`](https://github.com/leanprover/lean4checker) and `leanchecker`; the [Lean LSP MCP server](https://github.com/oOo0oOo/lean-lsp-mcp) for the agent's Lean tools; and the GitHub Actions runner Alessandro set up for the pilot. Full credits are in [DESIGN.md §12](DESIGN.md#12-credits).
 
@@ -182,24 +187,36 @@ The extracted `sub_loop` moved its `mask` argument to the front and now also ret
 
 ## 6. Early results
 
-On the 15 dalek cases used during development, the bot repaired 17 of 95 proof breaks (4 of 15 cases accepted, the rest escalated). On held-out SPQR, it accepted 4 of 5 cases (32 of 32 proofs in them). Codex and Claude Code both repaired all 49 proofs in the 7 cases where an agent runs, with mostly different proofs.
+On the 15 dalek cases used during development, the bot repaired 17 of 95 proof breaks (4 of 15 cases accepted, the rest escalated). On held-out SPQR, it accepted 4 of 5 cases (32 of 32 proofs in them). Codex and Claude Code both repaired all 49 proofs in the 7 cases where an agent runs, with mostly different proofs. On live PRs and in the weekly Aeneas update the numbers are still small (one libsignal-verify PR; one scheduled run so far).
 
 Every number with its denominator, tool commit and source is in [RESULTS.md](RESULTS.md). Every report is linked from [examples/reports](examples/reports/README.md).
 
-## 7. Limits of the prototype
+## 7. Where it runs, and its limits
 
-- **Replays only.** It runs historical cases on a laptop, or one at a time on a GitHub-hosted runner by manual dispatch. It opens no PRs.
-- **Three target repos configured:** curve25519-dalek-lean-verify, SparsePostQuantumRatchet-verify (SPQR) and SymCrypt.
-- **Two agents:** Claude Code and Codex CLI. Codex's cost is an upper bound ("at most"), because its usage reports cannot show which requests were long enough to cost more. Codex cannot enforce a turn or dollar cap itself, so the target configs cap it by time (and by the run's dollar cap, checked between attempts).
+Where it runs (2026-12-21):
+
+| Where | Since | How | What it posts |
+|---|---|---|---|
+| libsignal-verify, on its PRs | 2026-11-03 | the repo's `self-heal.yml` calls `pr-repair.yml` | the Repair section, in a comment of its own on the PR |
+| SPQR, on its PRs | 2026-11-16 | the same | the Repair section, inside SPQR's own `sorry-delta` comment |
+| Weekly Aeneas update: SPQR, libsignal-verify, upstream curve25519-dalek (BAIF's elliptic-curve library first) | scheduled since 2026-12-21 | `toolchain-bump.yml` in this repo | one comment per run on the tracking issue; the branch is an artifact |
+| Historical replays: curve25519-dalek-lean-verify, SPQR, libsignal-verify, SymCrypt | 2026-10 | `shfv repair --case`, or `replay.yml` by hand | nothing |
+
+curve25519-dalek does not call the bot on its PRs; it is covered by replays and the weekly update. How to add a repo: [ONBOARDING.md](ONBOARDING.md).
+
+Limits:
+- **Shadow mode.** The bot comments and never pushes; a person applies its patch. The weekly update does not open PRs on the targets yet (that needs a GitHub App); the branches are posted by hand from the run's artifacts.
+- **Same-repo PRs by trusted authors only.** A fork's PR, or one by an author without write access, is never built on a runner that has model access.
+- **Two agents:** Claude Code and Codex CLI. Codex's cost is an upper bound ("at most"), because its usage reports cannot show which requests were long enough to cost more. Codex cannot enforce a turn or dollar cap itself, so the target configs cap it by time (and by the run's dollar cap, checked between attempts). Keyless model access works for Claude Code only.
 - **Partial acceptance, whole candidate.** Since 2026-11-03 each repaired proof is accepted on its own when it does not rest on anything still broken, so a PR that also needs a human (say, a statement that no longer type-checks) still gets the repairs the bot can make; CI stays red until the human part is done. But the gate judges the bot's candidate as a whole, so one bad repair costs the others.
 - **Build and import breaks** are not handled.
-- **Cost caps are accounting, not enforcement.** A metering proxy that holds the API key and enforces a hard cap is planned with the GitHub Actions version.
+- **Per-run cost caps are accounting, not enforcement.** The pipeline checks its dollar cap between attempts, and Claude Code enforces its own within a session. With keyless access, the Claude Console workspace's monthly spend limit is a hard limit across runs. A metering proxy is still planned.
 - **Kernel replay is incomplete** in modules that use native-code proofs; such acceptances are flagged.
 - **The gate is tested, not proved.**
 
 ## 8. Where next
 
 - The results so far: [RESULTS.md](RESULTS.md).
-- To run it: [CLI.md](CLI.md).
+- To run it: [CLI.md](CLI.md); on GitHub Actions: [ACTIONS.md](ACTIONS.md).
 - To call it from another tool or agent: [REPORT.md](REPORT.md).
 - For the reasons behind each choice: [DESIGN.md](DESIGN.md).

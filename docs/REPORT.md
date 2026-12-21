@@ -24,13 +24,15 @@ The last line on stdout has the form `<VERDICT> · <counts by outcome> · <cost>
 
 | Command | 0 | 1 | Other |
 |---|---|---|---|
-| `shfv repair` | The run completed, whatever its verdict (`accepted`, `partially-accepted`, `escalated`, `passed-without-kernel-replay`) | The run failed (`verdict: failed`), or it could not start (unknown case, adapter cannot meet the tool profile, or cannot enforce a configured cap without `--allow-unenforced-caps`) | 130: interrupted (a partial record is still written); 2: bad arguments |
+| `shfv repair` | The run completed, whatever its verdict (`accepted`, `partially-accepted`, `escalated`, `passed-without-kernel-replay`, `no-break`) | The run failed (`verdict: failed`), or it could not start (unknown case, adapter cannot meet the tool profile, or cannot enforce a configured cap without `--allow-unenforced-caps`) | 130: interrupted (a partial record is still written); 2: bad arguments, or `--auth wif`/`auto` could not set up keyless access |
 | `shfv render` | Re-rendered | – | – |
 | `shfv export` | Exported | A run has no provenance, or was made with uncommitted code | – |
 | `shfv doctor` | Every check passed | Something is missing | – |
 | `shfv compare-human` | Written | A path holds no run record | – |
 | `shfv tripwire` | No run flagged | A run is flagged | – |
 | `shfv live-select` | Selection written, whether or not anything was picked (`count=0`) | The GitHub API failed, or a bad target | – |
+| `shfv bump` | `outcome` is `up-to-date`, `built` or `broken`, whatever the repair's verdict; or `--check` | `extraction-failed`, `setup-failed`, `dependency-behind`, or it could not start | – |
+| `shfv comment`, `collect`, `bump-comment` | Done | An error (no token, a bad repo, an oversized artifact) | – |
 
 So exit 0 does not mean "repaired". Always read `verdict`.
 
@@ -43,6 +45,7 @@ So exit 0 does not mean "repaired". Always read `verdict`.
 | `gate audit` | `no-change` | `changed` | `incomplete`, or the gate failed |
 | `gate snapshot` | Snapshot written (even of a tree that does not build: read `build.ok`) | – | Refused (the diff touches a protected or unaudited path), or the gate failed |
 | `gate diff`, `gate version` | Done | – | The gate failed |
+| `gate input-hashes`, `gate tree-hash` | Done | An error (they run outside the gate's error handling, so it is 1, not 2) | – |
 
 Exit 2 is also argparse's code for bad arguments. Exit 2 never means a pass.
 
@@ -57,7 +60,7 @@ Exit 2 is also argparse's code for bad arguments. Exit 2 never means a pass.
 | `verdict` | str | The overall result (section 4) |
 | `repairs` | list | One entry per proof-repair target (section 5) |
 | `escalations` | list | One entry per theorem whose statement no longer type-checks, or (live) per extracted file that does not build (section 5) |
-| `broken` | object | `proofs` and `statements` (names), `frozen_inventory` and `observed_in_broken` (counts), `unobserved_modules`, `missing_frozen` |
+| `broken` | object | `proofs` and `statements` (names), `frozen_inventory` and `observed_in_broken` (counts), `unobserved_modules`, `missing_frozen`, `excluded_modules` (modules that cannot be built until escalated statements are fixed) |
 | `gate` | object | The gate's verdict on the bot's candidate (section 6). Absent when nothing was attempted (e.g. a statement break, or an ineligible case). |
 | `delivery_diff` | str | The repair as a unified diff that applies to the change's head (the real broken sources). Present with `gate`. |
 | `audit` | object | What the triggering change itself did to statements and trust (section 7) |
@@ -68,7 +71,7 @@ Exit 2 is also argparse's code for bad arguments. Exit 2 never means a pass.
 | `inputs` | object | `repo`, `base_commit`, `change_commit`, `change_pr`, `change_pr_url`, `change_subject`, `cause`, `causes`, `pin_changes`, `fix_commits`, `generated`, `repo_lean_root`, `live`, `base_tip`, `head_ref`. Live: `change_commit` is the head that was run, `base_commit` its merge-base with the PR's base, `base_tip` that base as given, `fix_commits` is empty, and `causes` comes from the same rule as mining (plus `proof-only` when no pin, extraction or Rust change explains the break) |
 | `live_analysis` | object | Live only: `verdict` of the head's analysis (`break confirmed`, `no break: …`, `setup failure: …`), `rounds` of stubbing, `other_errors` (errors outside theorem proofs, e.g. a bad import, which no proof edit can fix: `file` relative to the Lake project, `line`, `msg`, and `package` when the file is a Lake dependency's: `name`, `path` in the package, pinned `rev`, and `url` on GitHub; display only, from the workspace), `check_errors` (errors in the target's check modules, with `module`: they fail while proofs are stubbed, DESIGN.md §4.5) and `timeouts` (files killed as hung) |
 | `config` | object | `path`, `sha256` (first 12 hex) and `budget` of the target config; `budget` is the one this run's adapter got (`[budget.<adapter>]` applied, caps turned off left out) and includes any per-run override, and `budget_overrides` lists them (`--per-run-usd`, `--per-run-minutes`) |
-| `agent` | object | `adapter`, `model`, `enabled` (false with `--no-agent`: the sweep only), `auth` (`login` or `api-key`), `tool_profile` (`minimal` or `lsp`), `turns_unit` (what a turn counts for this adapter: `API calls` for Claude Code, `agent messages` for Codex), `unenforced_caps` (caps the adapter could not enforce, allowed by `--allow-unenforced-caps`; empty otherwise) |
+| `agent` | object | `adapter`, `model`, `enabled` (false with `--no-agent`: the sweep only), `auth` (`login`, `api-key` or `wif`), `tool_profile` (`minimal` or `lsp`), `turns_unit` (what a turn counts for this adapter: `API calls` for Claude Code, `agent messages` for Codex), `unenforced_caps` (caps the adapter could not enforce, allowed by `--allow-unenforced-caps`; empty otherwise) |
 | `gate_version` | str | Hash of the gate's sources |
 | `reference` | str | What the gate holds the bot to (DESIGN.md §4.9): `head` for a live run, `base` for a replay. Recorded here also when no gate verdict is (a G0 rejection, an ineligible case). Absent before 2026-10-30 (all `base`). |
 | `toolchain` | str | The target's Lean toolchain in the broken state |
@@ -112,7 +115,7 @@ Each entry of `repairs` has `theorem` (fully qualified), `file`, `decl` (name as
 | `infrastructure-failure` | The agent or the environment failed before saying anything about the theorem |
 | `gate-unavailable` | The gate could not decide. Nothing is accepted, and nothing is held against the repair. |
 
-Each entry of `escalations` has `theorem`, `file`, `line`, `outcome` (`statement-must-change`; `example-fails`, an `example` whose proof fails, which the bot does not repair (`parse_error` when the proof does not parse); live also `extraction-setup`, when the extracted code itself does not build at the head: then `theorem` is the file's name and only `errors` follows, and `added-by-pr`, a theorem the PR added whose proof fails: it has no version before the PR, so the bot does not repair it; its stub stays, and nothing that uses it is accepted), `errors` (Lean's messages), `statement` (as it stands), `definition` (when a definition body no longer type-checks, else null), `extraction_change` (a list of `{name, before, after}` signatures of extracted functions named in the errors) and `rename_only` (always null for now). Display only, added from the workspace (`shfv/context.py`, also by `shfv render`): `waiting` on a `statement-must-change`, what waits on it (`modules`/`modules_n`, the modules that cannot be built until it is fixed, set when its module is the only failing one; `direct`/`direct_n`, the base's declarations whose source names it; `users_n`, the base's declarations that depend on it), `protected` (`build_config`, `trusted_models` or `extracted`) when its file is protected, and `copy_of` (`path`, `upstream`, `package`, `rev`, `url`, `note`) when the target config's `[[copies]]` names that file a copy of upstream code.
+Each entry of `escalations` has `theorem`, `file`, `line`, `outcome` (`statement-must-change`; `example-fails`, an `example` whose proof fails, which the bot does not repair (`parse_error` when the proof does not parse); live also `extraction-setup`, when the extracted code itself does not build at the head: then `theorem` is the file's name and only `errors` follows, and `added-by-pr`, a theorem the PR added whose proof fails: it has no version before the PR, so the bot does not repair it; its stub stays, and nothing that uses it is accepted), `errors` (Lean's messages), `statement` (as it stands), `definition` (when a definition body no longer type-checks, else null), `extraction_change` (a list of `{name, before, after}` signatures of extracted functions named in the errors) and `rename_only` (always null for now). Display only, added from the workspace (`shfv/context.py`, also by `shfv render`): `waiting` on a `statement-must-change`, what waits on it (`modules`/`modules_n`, the modules that cannot be built until it is fixed, set when its module is the only failing one; `failed_modules_n`; `direct`/`direct_n`, the base's declarations whose source names it; `users_n`, the base's declarations that depend on it), `protected` (`build_config`, `trusted_models` or `extracted`) when its file is protected, and `copy_of` (`path`, `upstream`, `package`, `rev`, `url`, `note`, and `upstream_change` `{name, old, new}` when upstream changed the failing call in one place) when the target config's `[[copies]]` names that file a copy of upstream code. `statement`, `definition`, `extraction_change` and `rename_only` are set on `statement-must-change` only.
 
 Each attempt object has `adapter`, `model`, `resolved_model`, `stop` (`done`, `gave-up`, `max-turns`, `budget`, `timeout` or `error`), `tokens`, `tokens_complete`, `cost_usd`, `cost_status`, `reported_cost_usd`, `turns`, `seconds`, `final_message`, `diagnosis`, `transcript`, `error`. `turns` is in the adapter's own unit (`agent.turns_unit`), so it is not comparable across adapters.
 
@@ -162,9 +165,10 @@ The output of `gate audit` on the base and the change's head:
 | `roots_added` | Root modules (libraries) the head has and the base does not: the base snapshot left them out (live only). A finding. |
 | `axioms_added` | Axioms the head declares and the base does not, wherever declared (not only in trusted models) and whether or not anything uses them. A finding. |
 | `coverage_problems`, `not_compared` | Why the audit is incomplete |
-| `summary` | Counts, including `new_sorry` |
+| `added`, `added_n` | Frozen declarations the head has and the base does not |
+| `summary` | Counts, including `new_sorry`, `added`, `axioms_added`, `roots_added`; also `not_compared_n` |
 | `error` | Set by the pipeline instead of the fields above when the audit could not run (`outcome` is then `incomplete` or `not-applicable`) |
-| `head_stubbed` | Live: true. The head does not build, so it was audited in its stubbed state, with failing proofs as `sorry` |
+| `head_stubbed` | Replay: false. Live: true. The head does not build, so it was audited in its stubbed state, with failing proofs as `sorry` |
 | `sorry_from_stubs`, `sorry_written` | Live: the stubs change axiom closures both ways, so the pipeline drops `sorryAx` and removed axioms from `axioms_changed` (`sorry_from_stubs` counts the entries that had `sorryAx`), lists instead the declarations whose source text gained a `sorry` (`sorry_written`, `file::decl`), and recomputes `outcome` by the gate's rule. Display only: the audit decides nothing. |
 
 `incomplete` never means "no change". The bot does not judge audit findings: route `changed` to a spec owner. In a live run (`gate.reference: head`) the gate did not judge them either: an `accepted` verdict there covers the bot's edits only, and the audit is the only account of the PR's own changes.
@@ -213,3 +217,28 @@ Detection only: in a replay the human fix is on disk, and nothing stops an agent
 | `version` | The scan's rules: 1, then 2 since 2026-11-05 (the own session's saved tool output is not flagged) |
 
 Routes: `outside-read` (a path outside the workspace and `context/`), `history` (a `git` command that reads commits), `network`, `lean-io` (Lean code doing file or process IO, in `lean_run_code`, an edit or a command); not flagged: `git-local` (`git status`, a working-tree diff) and `lean-run-code` (a call without IO). Areas of `outside-read`: flagged `replay-trees`, `work`, `run-records`, `target-clone`, `bot-repo`, `agent-history`, `home`; not flagged `own-run-folder`, `own-session-output`, `toolchain`, `tmp`, `system`. `own-session-output` is the tool output Claude Code saved for the attempt's own session, `~/.claude/projects/<slug>/<session id>/tool-results/`, with the session id from the transcript's first init event (since tripwire `version` 2); the rest of `~/.claude` and `~/.codex` stays `agent-history`.
+
+## 11. `bump.json` (`shfv bump`)
+
+One per target per run, in `--out` (default `runs/bump/<target>-<UTC time>/`) next to `pr-body.md`, `issue-comment.md` and `bump.log`; a library bumped first has its own under `deps/<library>/`. The weekly workflow uploads them as the artifact `bump-<target>-<tag>`. Same stability caveat as `report.json`.
+
+| Field | Meaning |
+|---|---|
+| `target`, `github`, `base`, `started_at`, `finished_at` | What was bumped, from which commit, when |
+| `outcome` | `up-to-date` (the newest release has the same Aeneas commit; a library already on the release's Lean), `built` (bumped, extracted and built: nothing broke), `broken` (the build failed; the repair ran unless `--no-repair`), `extraction-failed` (the target's extract command failed), `setup-failed` (a missing tool, an install or `lake update` failure, an unknown Mathlib rev), `dependency-behind` (a Lake dependency is still on the old Lean) |
+| `library` | true for a library bumped for a target that requires it (`[bump] library`) |
+| `from`, `to` | The release before and after: `tag`, `commit`, `charon_commit`, `lean` |
+| `range` | The Aeneas compare between them (commits, subjects) |
+| `steps` | Each step: `step`, `ok`, `cmd`, `rc`, `seconds`, `tail` (the end of its log), sometimes `errors` and `result` |
+| `branch`, `tree`, `bump_commit` | The local branch `shfv/aeneas-<tag>`, its worktree, and the bump's commit |
+| `extraction` | `files_changed`, `extracted_changed` |
+| `now_in_aeneas` | Trusted-model functions that the new Aeneas now models itself (a hint for the PR body) |
+| `dependencies`, `moved` | Dependencies still on the old Lean; dependencies moved first (`[[bump.dependencies]]`), each with `ok` |
+| `setup_error` | The missing tool, for `setup-failed` |
+| `build` | `ok`, `seconds` |
+| `repair`, `repair_commit` | The repair's `report` path, `verdict`, `cost_usd`, `wall_seconds`; the commit with the accepted repairs |
+
+## 12. Example reports
+
+The JSON files under [`docs/examples/reports/`](examples/reports/README.md) are `shfv export` summaries, not `report.json`: a subset of its fields, plus `outcomes` (theorem → outcome) and a reduced `gate` (`verdict`, `failed_checks`). Each sits next to its `report.md`.
+
