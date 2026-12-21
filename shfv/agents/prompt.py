@@ -73,12 +73,15 @@ def build_prompt(task: RepairTask) -> str:
               "statement itself, and any helper lemmas you added." if task.structured else
               f"End your reply with two or three sentences: what broke and what you changed. If you gave up, "
               f"end with a line starting `{GIVE_UP}` and the reason.")
+    failure = ("Its proof still builds, but since the change it gives a warning, and the repository's CI fails on "
+               "warnings:" if task.warning else "Its proof worked before the change. Now it fails with:")
+    clean = "no errors and no warnings in `" + task.decl + "`" if task.warning else "no errors"
     return f"""You are repairing a Lean 4 proof in a verified-Rust project (Rust → Charon/Aeneas → Lean).
 The upstream change {task.trigger} (cause: {task.cause}) broke the proof of one theorem.
 The working directory is the project, on toolchain {task.toolchain}, with Mathlib and Aeneas.
 
 Broken theorem: `{task.theorem}` (written `{task.decl}`), in `{task.file}` near line {task.line}.
-Its proof worked before the change. Now it fails with:
+{failure}
 
 ```
 {errors}
@@ -110,5 +113,5 @@ Rules. They are checked mechanically afterwards, and any violation rejects the w
 - If you conclude that the statement can no longer be proved as written, do not change it.
   Stop and report that you gave up, and why.
 
-When you are done, make sure `{task.file}` builds with no errors. {ending}
+When you are done, make sure `{task.file}` builds with {clean}. {ending}
 """

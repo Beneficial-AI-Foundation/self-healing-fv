@@ -321,6 +321,7 @@ def build_state(name: str, d: Path, logdir: Path, fetch_cache: bool,
             "jobs": count_jobs(out),
             "hung": hung,  # files killed after FILE_TIMEOUT_S (repo-relative)
             "errors": [x for x in diags if x["severity"] == "error"],
+            "warnings": ci_warnings(diags),  # used only when the target's CI fails on warnings
             "tail": "" if rc == 0 else out[-3000:]}
 
 
@@ -353,6 +354,30 @@ def parse_diags(out: str) -> list[dict]:
             x["kind"] = classify_msg(x["msg"])
             unique.append(x)
     return unique
+
+
+SORRY_WARNING = re.compile(r"^declaration uses .sorry.")
+DEPRECATED_RE = re.compile(r"`([^`]+)` has been deprecated[:,]?\s*(?:use|Use) `([^`]+)` instead")
+
+
+def ci_warnings(diags: list[dict]) -> list[dict]:
+    """The warnings a target's CI fails on when it fails on warnings (`[lean] ci_fails_on_warnings`,
+    DESIGN.md §3.6): every warning but `declaration uses 'sorry'`, which the stubs make and which no
+    delivered patch carries. Each with its kind: `deprecated` (Lean names the replacement), `linter`,
+    or `warning`."""
+    out = []
+    for d in diags:
+        if d["severity"] != "warning" or SORRY_WARNING.match(d["msg"]):
+            continue
+        kind = ("deprecated" if DEPRECATED_RE.search(d["msg"]) else
+                "linter" if re.search(r"\blinter\.", d["msg"]) else "warning")
+        out.append({**d, "kind": kind})
+    return out
+
+
+def warning_key(w: dict) -> tuple[str, str]:
+    """A warning without its position, to tell the base's warnings from the change's: lines move."""
+    return w["file"], w["msg"].split("\n", 1)[0]
 
 
 GUARD_HEADER = "Docstring on `#guard_msgs` does not match generated message:"
@@ -549,12 +574,19 @@ def replay(record: dict, repo: Path, work: Path, skip_base: bool) -> dict:
 
 
 def analyze_broken(broken: Path, project: Path, cfg: dict, miner: Miner, logdir: Path,
-                   overlay_external=None) -> dict:
+                   overlay_external=None, warnings_fail: bool = False, base_warnings: list[dict] | None = None) -> dict:
     """Build the broken state round by round (sorrying failing proof bodies to unblock
     downstream modules) and classify every break. `broken` is the repo root of the state,
     `project` its Lake project dir. Edits files under `broken` (it must be a disposable copy).
     `overlay_external`, if given, is called once when the extracted code fails to build, to
-    bring in updated hand-written external models; it returns the overlaid paths."""
+    bring in updated hand-written external models; it returns the overlaid paths.
+
+    `warnings_fail` (the target's CI fails on warnings, `[lean] ci_fails_on_warnings`): a proof that
+    builds but gives such a warning the base did not (`base_warnings`) is a break too, stubbed and
+    repaired like any other, since the gate lets the bot edit only broken proofs. Its detail entry
+    has `"warning": true`. A warning outside a proof body (a statement, a definition, a file-level
+    linter, the extracted code) cannot be repaired by a proof edit: it is listed in `ci_warnings`
+    for a human. Routing and display only: the gate decides acceptance without reading warnings."""
     lean_root = cfg["lean_root"]
     result = {}
     mods = project_modules(project)
@@ -566,12 +598,15 @@ def analyze_broken(broken: Path, project: Path, cfg: dict, miner: Miner, logdir:
     guard_errors: list[dict] = []  # `#guard_msgs` axiom checks that gained only `sorryAx` (the stubs)
     extraction_errors, external_overlaid, setup_failed, unparsed = [], [], False, False
     timeouts = []  # hung files: which declaration hangs is unknown, so all their proofs are sorried
+    ci_warned: dict[tuple, dict] = {}  # warnings CI fails on that no proof edit can fix (warnings_fail)
+    base_keys = {warning_key(w) for w in base_warnings or []}
     for rnd in range(1, MAX_ROUNDS + 1):
         st = build_state(f"broken-round{rnd}", project, logdir, fetch_cache=False, prefix=lean_root)
         errs = st["errors"]
+        warns = [w for w in st.get("warnings", []) if warning_key(w) not in base_keys] if warnings_fail else []
         rounds.append({"round": rnd, "ok": st["ok"], "errors_n": len(errs), "build_s": st["timings"]["build_s"],
-                       "jobs": st["jobs"]})
-        if st["ok"]:
+                       "jobs": st["jobs"], **({"warnings_n": len(warns)} if warnings_fail else {})})
+        if st["ok"] and not warns:
             break
         hung_to_sorry = {}
         for rel in st["hung"]:
@@ -581,7 +616,7 @@ def analyze_broken(broken: Path, project: Path, cfg: dict, miner: Miner, logdir:
             if names:
                 hung_to_sorry[rel] = names
             timeouts.append({"file": rel, "round": rnd, "sorried": sorted(names)})
-        if not errs and not hung_to_sorry:
+        if not st["ok"] and not errs and not hung_to_sorry:
             result["broken_tail"] = st["tail"]
             unparsed = True  # failed, but no diagnostic we could read: never report this as green
             break
@@ -678,6 +713,22 @@ def analyze_broken(broken: Path, project: Path, cfg: dict, miner: Miner, logdir:
                 header_errors.append(entry)
             else:
                 file_errors.append(entry)
+        # Warnings the target's CI fails on, after the errors: a proof with both is stubbed for its error.
+        for w in warns:
+            entry = {"file": w["file"], "line": w["line"], "kind": w["kind"], "msg": w["msg"][:600], "round": rnd}
+            if miner.classify(w["file"], head_of(w["file"])) in ("extraction", "external"):
+                ci_warned.setdefault(warning_key(w), {**entry, "decl": None, "where": "extracted"})
+                continue
+            decls, src_text = decls_of(w["file"])
+            name, where = locate(w, decls, src_text)
+            if where == "body" and name and decls[name]["kind"] in SORRYABLE and decls[name]["body"] != ":= by sorry":
+                k = f"{w['file']}::{name}"
+                if k not in sorried:
+                    to_sorry.setdefault(w["file"], set()).add(name)
+                    sorried[k] = {**entry, "decl": name, "where": "body", "warning": True, "decl_kind": decls[name]["kind"]}
+            else:
+                ci_warned.setdefault(warning_key(w), {**entry, "decl": name,
+                                                      "where": "definition" if where == "body" else where})
         if not to_sorry:
             break  # only non-sorryable errors left
         for rel, names in to_sorry.items():
@@ -717,6 +768,8 @@ def analyze_broken(broken: Path, project: Path, cfg: dict, miner: Miner, logdir:
         # Repairable by proof edits alone? If not, the bot must escalate (gates forbid statement changes).
         "needs_statement_change": bool(stmt_broken),
         "file_errors": file_errors,
+        # Warnings the target's CI fails on that no proof edit can fix (`warnings_fail`): for a human.
+        "ci_warnings": list(ci_warned.values()),
         "blocked_modules": blocked,
         # Files killed after FILE_TIMEOUT_S. Their proofs were all sorried to unblock importers,
         # so these are suspects, not ground truth; the file itself is a break.
@@ -789,7 +842,7 @@ def replay_generated(case_id: str, cfg_name: str, base_root: Path, upgraded_root
     return result
 
 
-def replay_live(case_id: str, repo: Path, base: str, head: str, work: Path) -> dict:
+def replay_live(case_id: str, repo: Path, base: str, head: str, work: Path, warnings_fail: bool = False) -> dict:
     """The broken state of a live change (DESIGN.md §3.6): `head` as committed (proofs, extracted
     code and pins all from the head), against `base`, which must build green. Three trees under
     <work>/<case>: base (built), broken (the head, built in rounds with failing proofs stubbed,
@@ -804,6 +857,7 @@ def replay_live(case_id: str, repo: Path, base: str, head: str, work: Path) -> d
     t_start = time.time()
     store = Store(work, git)
     result = {"case_id": case_id, "live": True, "base_commit": base, "head_commit": head,
+              "ci_fails_on_warnings": warnings_fail,
               "replayed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "machine": {"cpus": os.cpu_count()}}
     timing = result["timing"] = {}
@@ -844,7 +898,8 @@ def replay_live(case_id: str, repo: Path, base: str, head: str, work: Path) -> d
         result["verdict"] = "invalid: the head's dependencies could not be set up"
         timing["total_s"] = round(time.time() - t_start)
         return result
-    result.update(analyze_broken(broken, proj(broken), cfg, miner, logdir))
+    result.update(analyze_broken(broken, proj(broken), cfg, miner, logdir, warnings_fail=warnings_fail,
+                                 base_warnings=result["base"].get("warnings")))
     timing["broken_rounds_s"] = result.pop("_rounds_s")
     timing["total_s"] = round(time.time() - t_start)
     return result

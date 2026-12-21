@@ -307,6 +307,9 @@ def sh(args: list[str] | str, cwd: Path, log: Path, env: dict | None = None, tim
            "seconds": round(time.time() - t0), "tail": lines[-LOG_TAIL:]}
     if errors:
         out["errors"] = [ln for ln in lines if ln.startswith("error: ") and ln != "error: build failed"][:MAX_ERRORS]
+        # Warnings a CI that fails on warnings counts (`[lean] ci_fails_on_warnings`); Lake repeats each in its summary.
+        out["warnings"] = list(dict.fromkeys(ln for ln in lines if ln.startswith("warning: ")
+                                             and not re.search(r": declaration uses .sorry.", ln)))[:MAX_ERRORS]
     return out
 
 
@@ -459,9 +462,13 @@ class Bump:
         self.step("cache", sh(["lake", "exe", "cache", "get"], proj, self.log, env))  # best effort
         targets = self.cfg["lean"].get("build_targets", [])
         r = sh(["lake", "build", *targets], proj, self.log, env, errors=True)
-        self.record["build"] = {"ok": r["rc"] == 0, "seconds": r["seconds"]}
+        # The target's CI fails on warnings (dalek's `lake build --wfail`, SPQR's lean.yml): a build that
+        # passes with such warnings would still fail there, so it goes to the repair as well (DESIGN.md §3.6).
+        warned = r["warnings"] if self.cfg["lean"].get("ci_fails_on_warnings") else []
+        self.record["build"] = {"ok": r["rc"] == 0, "seconds": r["seconds"],
+                                **({"ci_warnings": len(warned)} if self.cfg["lean"].get("ci_fails_on_warnings") else {})}
         self.step("build", {**r, "build_rc": r["rc"], "rc": 0})  # a failed build is what the repair step is for
-        self.record["outcome"] = "built" if r["rc"] == 0 else "broken"
+        self.record["outcome"] = "built" if r["rc"] == 0 and not warned else "broken"
         self.save()
         return True
 
@@ -686,7 +693,8 @@ def classify(rec: dict, rep: dict | None) -> str:
         names = ", ".join(f"`{n}`" for n in held) or "inherited packages"
         return f"blocked on dependencies still on the old Lean ({names}), not about Aeneas"
     if rec.get("outcome") == "built" or (rep or {}).get("verdict") == "no-break":
-        return "no break"
+        # Only warnings the repo's CI fails on, none of them in a proof (`ci_fails_on_warnings`).
+        return "no break, but the repo's CI fails on its warnings" if (rep or {}).get("ci_warnings") else "no break"
     esc = [e.get("outcome") for e in (rep or {}).get("escalations", [])]
     if "extraction-setup" in esc:
         return "likely regression: extracted code does not build"
@@ -720,6 +728,10 @@ def left_items(rep: dict | None) -> list[dict]:
                     # Repair entries carry the pipeline's reason, not Lean's message (that is in the report).
                     "lean": e.get("reason") or "",
                     "blocked_by": e.get("blocked_by") or []})
+    # Warnings the target's CI fails on and the bot's patch leaves (outside proofs, or not repaired).
+    for w in rep.get("ci_warnings") or []:
+        out.append({"name": w.get("decl") or os.path.basename(w.get("file") or ""), "file": w.get("file"),
+                    "line": w.get("line"), "label": "ci-warning", "lean": (w.get("msg") or "").split("\n", 1)[0]})
     return out
 
 
@@ -775,6 +787,10 @@ def cell(rec: dict, rep: dict | None) -> dict:
     n_defs = sum(1 for e in (rep or {}).get("escalations", []) if e.get("definition") and e["theorem"] in stmt_names)
     detail = [plural(n_proofs, "proof"), plural(n_stmts - n_defs, "statement")] + \
         ([plural(n_defs, "definition")] if n_defs else [])
+    # Modules that fail or wait on one that does: what broke in them is not counted yet. SPQR's
+    # 2026-12-21 row read "2" with 398 modules unchecked behind its header linter copy.
+    if n_unbuilt := len(broken.get("excluded_modules") or []):
+        detail.append(f"{plural(n_unbuilt, 'module')} not checked")
     fixed = [e for e in (rep or {}).get("repairs", []) if e.get("outcome") == "repaired"]
     left = left_items(rep)
     labels: dict[str, int] = {}

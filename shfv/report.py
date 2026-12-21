@@ -639,7 +639,10 @@ def render(r: dict, apply_cmd: str | None = None) -> str:
     out.append("| | |")
     out.append("|---|---|")
     out.append(f"| **Cause** | {cause_text(r)} |")
-    out.append(f"| **Broken** | {n_proofs} proof{'s' * (n_proofs != 1)} · {n_stmts} statement{'s' * (n_stmts != 1)} |")
+    n_warned = sum(1 for e in repairs if e.get("warning"))
+    out.append(f"| **Broken** | {n_proofs} proof{'s' * (n_proofs != 1)}"
+               + (f" ({n_warned} only for a warning the repo's CI fails on)" if n_warned else "")
+               + f" · {n_stmts} statement{'s' * (n_stmts != 1)} |")
     if t.get("attempts"):
         unit = r["agent"].get("turns_unit")  # turns count different things per agent harness
         unenforced = r["agent"].get("unenforced_caps")
@@ -669,6 +672,13 @@ def render(r: dict, apply_cmd: str | None = None) -> str:
                        + ": " + ", ".join(f"[`{f}`]({u})" if u else f"`{f}`" for f, u in list(d["files"].items())[:5])
                        + ". The bot repairs only this repository's proofs.")
             out.append("")
+    if warned := r.get("ci_warnings"):
+        out.append(f"**Warnings the repo's CI fails on** ({len(warned)}{'+' if len(warned) >= 50 else ''}; "
+                   "the gate does not check warnings, so these are left for a human: they are outside proofs, "
+                   "or in proofs the bot did not repair):")
+        out.append("")
+        out.append(fence("\n\n".join(f"{error_where(r, w)} {w['msg']}" for w in warned[:8]), limit=3000))
+        out.append("")
     checks = sorted({e["module"] for e in (r.get("live_analysis") or {}).get("check_errors") or []})
     if checks:
         out.append("The target's own check modules (" + ", ".join(f"`{m}`" for m in checks) + ") fail with the "

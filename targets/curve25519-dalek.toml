@@ -27,6 +27,9 @@ source_roots = ["ForHumans/", "Proofs/"]
 # the allowed axioms. Nothing audited imports it; it fails while proofs are stubbed, and a complete
 # repair must pass it.
 check_modules = ["ForHumans.AxiomCheck"]
+# The repo's CI builds with `lake build --wfail` (.github/workflows/lean-build.yml): a live run treats
+# a proof that gives a warning as broken, and reports the warnings it cannot fix (DESIGN.md §3.6).
+ci_fails_on_warnings = true
 lean_num_threads = 8
 
 [protected]
