@@ -45,7 +45,7 @@ So exit 0 does not mean "repaired". Always read `verdict`.
 | `gate audit` | `no-change` | `changed` | `incomplete`, or the gate failed |
 | `gate snapshot` | Snapshot written (even of a tree that does not build: read `build.ok`) | – | Refused (the diff touches a protected or unaudited path), or the gate failed |
 | `gate diff`, `gate version` | Done | – | The gate failed |
-| `gate input-hashes`, `gate tree-hash` | Done | An error | – |
+| `gate input-hashes`, `gate tree-hash` | Done | – | The gate failed (a missing input, an unreadable config, a root module with no file) |
 
 Exit 2 is also argparse's code for bad arguments. Exit 2 never means a pass.
 
