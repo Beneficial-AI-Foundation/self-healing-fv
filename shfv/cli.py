@@ -29,7 +29,7 @@ from pathlib import Path
 from . import provenance, wif
 from . import report as report_mod
 from .agents import ADAPTERS
-from .pipeline import BOT_REPO, ROOT, WORK, Run, agent_budget, check_capabilities, fmt_s
+from .pipeline import BOT_REPO, ROOT, RUNS, WORK, Run, agent_budget, check_capabilities, fmt_s
 EXAMPLES = ROOT / "docs" / "examples" / "reports"
 
 
@@ -232,7 +232,7 @@ def check_line(label: str, r) -> str:
     return "\n".join([head] + [f"    {ln}" for ln in lines])
 
 
-def doctor(config: Path, repo: Path | None = None, work: Path = WORK, runs: Path = ROOT / "runs",
+def doctor(config: Path, repo: Path | None = None, work: Path = WORK, runs: Path = RUNS,
            adapter: str | None = None) -> int:
     """Check what a run needs before spending anything (review finding 16), for the target's agent
     adapter or the one given."""
@@ -295,7 +295,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--repo", type=Path, help="local clone of the target repo (default: ~/baif/<github name>)")
     r.add_argument("--work", type=Path, default=WORK,
                    help=f"replay workspaces (default: $SHFV_WORK or {WORK}; keep it outside this repo and the clones)")
-    r.add_argument("--runs", type=Path, default=ROOT / "runs")
+    r.add_argument("--runs", type=Path, default=RUNS,
+                   help=f"run records (default: $SHFV_RUNS or {RUNS}; keep it outside this repo and the clones)")
     r.add_argument("--attempt-anyway", action="store_true",
                    help="also run the agent on theorems whose statement no longer type-checks (demo; §3.3 S2 "
                         "escalates them without an attempt)")
@@ -329,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--agent", choices=sorted(ADAPTERS), help="agent adapter to check (default: the target config's)")
     d.add_argument("--repo", type=Path, help="local clone of the target repo (default: ~/baif/<github name>)")
     d.add_argument("--work", type=Path, default=WORK)
-    d.add_argument("--runs", type=Path, default=ROOT / "runs")
+    d.add_argument("--runs", type=Path, default=RUNS)
     e = sub.add_parser("export", help="copy runs' reports into docs/examples/reports with an index")
     e.add_argument("runs", type=Path, nargs="+", help="run directories (runs/<case>/<run id>)")
     e.add_argument("--to", type=Path, default=EXAMPLES)
@@ -386,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
     bu.add_argument("--lean-threads", type=int, help="LEAN_NUM_THREADS for the build and the repair")
     bu.add_argument("--work", type=Path, default=WORK)
     bu.add_argument("--out", type=Path, help="where bump.json, pr-body.md and issue-comment.md go "
-                    "(default: runs/bump/<target>-<UTC time>)")
+                    "(default: <$SHFV_RUNS or ~/baif/shfv-runs>/bump/<target>-<UTC time>)")
     bu.add_argument("--no-agent", action="store_true", help="the repair's no-model sweep only")
     bu.add_argument("--auth", choices=["login", "api-key", "wif", "auto"], default="login",
                     help="the repair agent's authentication, as for repair; the key and the WIF settings are "
@@ -400,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "bump":
         from . import bump
-        out = a.out or ROOT / "runs" / "bump" / f"{a.target}-{provenance.now().strftime('%Y%m%dT%H%M%SZ')}"
+        out = a.out or RUNS / "bump" / f"{a.target}-{provenance.now().strftime('%Y%m%dT%H%M%SZ')}"
         return bump.main(a.target, a.repo, a.base, a.to, a.work, out, a.check, a.no_repair, a.per_run_usd,
                          a.lean_threads, ["--no-agent"] if a.no_agent else [], a.auth)
     if a.cmd == "bump-comment":

@@ -82,7 +82,7 @@ Then run the live path once, with no agent, on a recent commit that changed a pi
 uv run shfv repair --target <name> --repo <clone> --base <parent sha> --head <sha> --no-agent
 ```
 
-It builds the head, finds what broke, runs the gate and writes `runs/<name>/live-<head8>/<run id>/report.md`. What to look for: the audit names statement changes you expect and no files you consider proofs as protected; `gate-unavailable` with reasons (a check module, a root module with no file) means the config is wrong, not the proofs. CLI.md section 8 has the troubleshooting table. Then open a PR here with the mining entry and the config.
+It builds the head, finds what broke, runs the gate and writes `~/baif/shfv-runs/<name>-live-<head8>/<run id>/report.md` (or under `$SHFV_RUNS`). What to look for: the audit names statement changes you expect and no files you consider proofs as protected; `gate-unavailable` with reasons (a check module, a root module with no file) means the config is wrong, not the proofs. CLI.md section 8 has the troubleshooting table. Then open a PR here with the mining entry and the config.
 
 ## 4. The federation rule (keyless model access)
 

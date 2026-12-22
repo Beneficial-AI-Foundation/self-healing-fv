@@ -170,3 +170,13 @@ def test_a_config_check_failure_fails_doctor(monkeypatch, capsys, tmp_path):
     shutil.copy(CONFIG, other)
     assert cli.doctor(other, tmp_path) == 1
     assert '✗ mining/repos.json has no "not-in-mining" entry' in capsys.readouterr().out
+
+
+def test_the_default_run_records_pass_doctors_own_location_check():
+    """`--runs` defaults outside this repo and not nested with the workspaces (docs audit 2026-12-21:
+    the old default, runs/ in this repo, always set off doctor's own warning)."""
+    from shfv.cli import location_warnings
+    from shfv.pipeline import ROOT, RUNS, WORK
+    assert not RUNS.resolve().is_relative_to(ROOT)
+    assert location_warnings(WORK, RUNS, []) == []
+    assert location_warnings(WORK, ROOT / "runs", []), "the check itself still flags runs/ in this repo"

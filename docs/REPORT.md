@@ -14,7 +14,7 @@ runs/<repo>-<sha8>/<run id>/report.md      the full report (a target PR's commen
 runs/<repo>-<sha8>/latest                  symlink to the newest run
 ```
 
-A live run (`shfv repair --base <sha> --head <sha>`, DESIGN.md §3.6) has the case id `<repo>/live-<head8>` and writes to `runs/<repo>-live-<head8>/` the same way.
+A live run (`shfv repair --base <sha> --head <sha>`, DESIGN.md §3.6) has the case id `<repo>/live-<head8>` and writes to `<runs>/<repo>-live-<head8>/` the same way.
 
 The last line on stdout has the form `<VERDICT> · <counts by outcome> · <cost> · <time> → <path to report.md>`. Parse `report.json`, not that line.
 
@@ -222,7 +222,7 @@ Routes: `outside-read` (a path outside the workspace and `context/`), `history` 
 
 ## 11. `bump.json` (`shfv bump`)
 
-One per target per run, in `--out` (default `runs/bump/<target>-<UTC time>/`) next to `pr-body.md`, `issue-comment.md` and `bump.log`; a library bumped first has its own under `deps/<library>/`. The weekly workflow uploads them as the artifact `bump-<target>-<tag>`. Same stability caveat as `report.json`.
+One per target per run, in `--out` (default `<runs>/bump/<target>-<UTC time>/`, `<runs>` as for `shfv repair --runs`) next to `pr-body.md`, `issue-comment.md` and `bump.log`; a library bumped first has its own under `deps/<library>/`. The weekly workflow uploads them as the artifact `bump-<target>-<tag>`. Same stability caveat as `report.json`.
 
 | Field | Meaning |
 |---|---|

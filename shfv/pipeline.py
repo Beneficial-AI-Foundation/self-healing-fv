@@ -49,6 +49,8 @@ import replay_case  # noqa: E402  (also puts mining/ on sys.path)
 from mine_history import Git, parse_decls  # noqa: E402
 
 WORK = replay_case.WORK  # default replay workspaces: outside this repo (§8.5)
+# Default run records: outside this repo too, and not nested with WORK (§8.5, `doctor`'s location check).
+RUNS = Path(os.environ.get("SHFV_RUNS") or Path.home() / "baif" / "shfv-runs")
 STUB = ":= by sorry"
 NO_MODEL = "no-model"  # run ids of runs that called no model
 
