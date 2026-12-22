@@ -408,6 +408,16 @@ def test_recorded_hashes_that_cannot_be_read_cannot_be_judged(env, hashes):
     assert rc == 2, (hashes, v)
 
 
+@pytest.mark.parametrize("extra", [{"head_tree": None}, {"head_tree": ""}, {"other": None}, {"base": None}])
+def test_recorded_hashes_with_a_value_that_is_not_a_hash_cannot_be_judged(env, extra):
+    """A null or empty hash, or a key `input-hashes` never writes, is a malformed record, not a match:
+    `null` for an input that is not given used to compare equal to its absence (Codex review)."""
+    want = json.loads(recorded(env))
+    want.update(extra)
+    rc, v = compare_with_hashes(env, "hash-null", json.dumps(want))
+    assert rc == 2, (extra, rc, v and v.get("verdict"))
+
+
 def test_recorded_hashes_with_one_missing_cannot_be_judged(env):
     want = json.loads(recorded(env))
     del want["broken"]

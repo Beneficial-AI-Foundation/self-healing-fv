@@ -48,6 +48,9 @@ def tree_texts(root: Path) -> dict[str, str]:
     return out
 
 
+INPUT_HASH_KEYS = ("base", "broken", "head_tree")  # every key `input_hashes` can write
+
+
 def input_hashes(cfg: dict, base: Path, broken: Path, head_tree: Path | None) -> dict[str, str]:
     """sha256 of the snapshot files and of the head tree's Lean sources: recorded by the pipeline
     before any agent runs, checked by `compare --expect-hashes` (a cheap tamper check, §9.3)."""
@@ -191,6 +194,11 @@ def main(argv: list[str] | None = None) -> int:
             want = json.loads(a.expect_hashes.read_text())
             if not isinstance(want, dict):
                 raise ValueError("--expect-hashes is not a JSON object of hashes")
+            # Only keys `input-hashes` writes, each a non-empty string: a null for an input that is not
+            # given would otherwise compare equal to its absence below.
+            bad = sorted(str(k) for k, h in want.items() if k not in INPUT_HASH_KEYS or not isinstance(h, str) or not h)
+            if bad:
+                raise ValueError(f"--expect-hashes is not a record of input hashes (bad entries: {', '.join(bad)})")
             # The head tree is checked whenever it is an input: a recorded set without it is a mismatch.
             have = input_hashes(cfg, a.base, a.broken, a.head_tree)
             tampered = sorted(k if k in want and k in have else f"{k} ({'not recorded' if k in have else 'not given'})"

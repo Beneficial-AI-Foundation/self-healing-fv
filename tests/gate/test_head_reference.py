@@ -297,6 +297,25 @@ def test_a_head_tree_changed_after_it_was_recorded_cannot_be_judged(env):
     assert any("input changed" in u and "head_tree" in u for u in v["unavailable"]), v["unavailable"]
 
 
+def test_recorded_hashes_with_a_key_that_is_not_an_input_cannot_be_judged(env):
+    """Head reference: every input is given, so only a key `input-hashes` never writes can be absent
+    from the actual hashes; with a null value it used to compare equal to that absence (Codex review)."""
+    root, cfg = env["root"], env["cfg"]
+    r = gate("input-hashes", "--config", str(cfg), "--base", str(root / "B.json"), "--broken", str(env["K"]),
+             "--head-tree", str(env["head"]))
+    assert r.returncode == 0, r.stderr
+    run(env, "valid", fix(VALID))
+    for extra in ({"other": None}, {"head_tree": None}):
+        want = json.loads(r.stdout)
+        want.update(extra)
+        h = root / "extra.hashes.json"
+        h.write_text(json.dumps(want))
+        v = gate("compare", "--config", str(cfg), "--base", str(root / "B.json"), "--broken", str(env["K"]),
+                 "--diff", str(root / "valid.patch"), "--candidate", str(root / "valid.C.json"), "--reference", "head",
+                 "--head-tree", str(env["head"]), "--expect-hashes", str(h), "--out", str(root / "extra.V.json"))
+        assert v.returncode == 2, (extra, v.returncode, v.stderr)
+
+
 def test_recorded_hashes_that_are_not_an_object_cannot_be_judged(env):
     root, cfg = env["root"], env["cfg"]
     run(env, "valid", fix(VALID))
