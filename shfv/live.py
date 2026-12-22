@@ -3,7 +3,8 @@ commits of a target repo, e.g. an open pull request.
 
   live_record  the case record of a live change: merge-base, head, PR, pins and causes, and no
                human fix. After setup the pipeline runs the same code as for a historical case.
-  select       which open PRs of the configured targets the silent workflow should run on
+  select       which open PRs of the configured targets the silent workflow should run on (parked,
+               and not kept in step with select_pr: docs/ACTIONS.md, "Live runs (silent)")
                (.github/workflows/live.yml): authored by someone trusted (`author_trust`), Lean
                check failing on the head, extraction check green on the same head, and not run
                before for that head.

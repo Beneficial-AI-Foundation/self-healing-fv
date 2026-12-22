@@ -63,6 +63,8 @@ The larger runner `self-healing-fv` stopped taking this repo's jobs after the re
 
 **When it runs:** on manual dispatch only. The daily `schedule` trigger is parked until there is a multi-repo need; a dispatch without `ref` does what a scheduled run would.
 
+**Status (2026-12-22): parked.** It has not run since target repos started calling `pr-repair.yml` on their own PRs, which is the path in use. Its PR selection (`select` in `shfv/live.py`) is not kept in step with `pr-repair.yml`'s (`select_pr`); they differ on drafts (pr-repair runs them, decided 2026-11-02; live skips them), forks (live runs a trusted author's fork; pr-repair never does), the `no-self-heal` label (only pr-repair honors it) and proof-only PRs (live runs them; pr-repair skips them). Align it with `select_pr` before using it again.
+
 **What it picks** (`shfv live-select`, `shfv/live.py`), for each target config with `[live] enabled = true` (dalek, SPQR and libsignal-verify):
 
 | Rule | Why |
