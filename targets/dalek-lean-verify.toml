@@ -55,11 +55,14 @@ sweep = true
 [live]
 # The silent live workflow (.github/workflows/live.yml, shfv/live.py): open PRs whose Lean check
 # failed on the head, if the extraction check passed on the same head (S1). Check names as the
-# repo's CI reports them. A dalek run needs the 8-core larger runner (docs/ACTIONS.md, run 1).
+# repo's CI reports them. dalek ran on the 8-core larger runner in October (docs/ACTIONS.md, run 1);
+# the standard runner also builds and repairs it, more slowly (bump run 49765370356, 2 h 39 min).
 enabled = true
 lean_check = "Build Lean Project"
 extraction_check = "Check Aeneas Extraction"
-runner = "self-healing-fv"
+# The standard runner until the 8-core larger runner `self-healing-fv` serves this repo again
+# (docs/ACTIONS.md, "Aeneas updates"); then switch back.
+runner = "ubuntu-latest"
 
 # USD per million tokens, used to compute cost from token counts for every adapter.
 # Anthropic first-party list prices from https://platform.claude.com/docs/en/about-claude/pricing
