@@ -26,9 +26,9 @@ on:
         type: boolean
         default: true
       per_run_usd:
-        description: "Per-run cost cap, USD (API-equivalent, from token counts)"
-        required: true
-        default: "15"
+        description: "Per-run cost cap, USD (API-equivalent, from token counts; empty: the target config's [budget] per_run_usd)"
+        required: false
+        default: ""
       per_run_minutes:
         description: "Per-run deadline, minutes"
         required: true

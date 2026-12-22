@@ -77,7 +77,7 @@ Caps are prototype guesses, the same in every shipped config. Cost is API-equiva
 | `per_theorem_usd` | number | none (the run's remainder) | Dollar cap per theorem, enforced inside a session by adapters that can (Claude Code). |
 | `per_theorem_minutes` | number | required | Wall-clock cap per theorem; the process group is killed at the deadline. |
 | `per_theorem_turns` | int | none | Turn cap per session. Claude Code counts model API calls, Codex agent messages. |
-| `per_run_usd` | number | required when the model is priced | Dollar cap per run, checked between attempts. `--per-run-usd` and the workflows' `per_run_usd` input override it. |
+| `per_run_usd` | number | required when the model is priced | Dollar cap per run, checked between attempts. `--per-run-usd` and the workflows' `per_run_usd` input override it when set; the replay, live and PR-repair workflows leave it empty by default, so CI uses this value. The weekly bump passes its own (30). |
 | `per_run_minutes` | number | required | One deadline for the whole run, from the start of preparation. |
 | `attempts_per_theorem` | int | 2 | A second attempt starts fresh and is told why the first failed. |
 

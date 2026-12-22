@@ -38,7 +38,7 @@ gh run download <run id> -R Beneficial-AI-Foundation/self-healing-fv     # fetch
 | `case` | `dalek-lean-verify/e65b46d0` | `<repo>/<sha8>`, as in `data/replay/` |
 | `agent` | off | Off: the no-model sweep only (`--no-agent`), and the job never sees the key. On: the agent runs on the `ANTHROPIC_API_KEY` secret (a dispatched replay has no WIF inputs; callers can pass them, see "Keyless model access"). |
 | `model` | the target config's | e.g. `claude-sonnet-5-5` |
-| `per_run_usd` | `15` | Per-run cost cap (`--per-run-usd`), API-equivalent from token counts. Until the metering proxy exists (§9.5), it is Claude Code's own enforcement plus the pipeline's accounting, not a hard limit. |
+| `per_run_usd` | empty | Per-run cost cap (`--per-run-usd`), API-equivalent from token counts. Empty: the target config's `[budget] per_run_usd`. Until the metering proxy exists (§9.5), it is Claude Code's own enforcement plus the pipeline's accounting, not a hard limit. |
 | `per_run_minutes` | `300` | Per-run deadline (`--per-run-minutes`), from the start of preparation |
 | `runner` | `ubuntu-latest` | Runner label. A dalek replay needs the larger runner `self-healing-fv` (8 cores, 32 GB, 300 GB SSD; see Pilot results) |
 | `upload_transcripts` | off | Also upload the agent's raw transcripts in the run record. Off by default because anyone can download a public repo's artifacts (see "What a run produces"). |
@@ -98,7 +98,7 @@ gh workflow run live.yml -R Beneficial-AI-Foundation/self-healing-fv -f agent=fa
 | `ref` | – | A branch, tag or SHA of the target to run on, instead of picking PRs. It need not be a PR, and the author, draft, Lean-check and already-run rules do not apply. The base is the default branch, or the PR's base if the ref is an open PR's head. |
 | `skip_checks` | off | With `ref`: run even if the extraction check did not pass on it |
 | `agent` | on | Off: the no-model sweep only |
-| `per_run_usd`, `per_run_minutes` | `15`, `300` | Per-run caps, as for a replay |
+| `per_run_usd`, `per_run_minutes` | empty, `300` | Per-run caps, as for a replay (an empty `per_run_usd` is the target config's) |
 | `max_runs` | `2` | PRs to run at most |
 | `upload_transcripts` | off | Also upload the agent's raw transcripts, as for a replay |
 
@@ -177,7 +177,7 @@ jobs:
     with:
       target: spqr
       pr: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr }}
-      per_run_usd: "15"   # optional: the per-run cost cap, USD (the default); per_run_minutes: "120"
+      # per_run_usd: "15"   # optional: overrides the target config's [budget] per_run_usd; per_run_minutes: "120"
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
