@@ -196,6 +196,10 @@ class Run:
         self.unenforced_caps = unenforced_caps or []  # caps the adapter cannot enforce (check_capabilities)
         with open(config, "rb") as f:
             self.cfg = tomllib.load(f)
+        # The target's CI fails on warnings (DESIGN.md §3.6): a live run treats a proof that gives one as
+        # broken, and a repair that leaves one is not done. Live only: replays keep their recorded ground
+        # truth. Routing and display only, never the gate.
+        self.warnings_fail = bool(live) and bool(self.cfg["lean"].get("ci_fails_on_warnings", False))
         self.profile = self.cfg["agent"].get("tool_profile", "lsp")
         # Per-run caps from the command line (e.g. a CI dispatch input); the report records them.
         self.budget_overrides = budget_overrides or {}
@@ -280,14 +284,16 @@ class Run:
         if saved.exists() and (self.case_dir / "head").is_dir() and \
                 all((t / self.wp / ".lake" / "build").exists() for t in trees):
             res = json.loads(saved.read_text())
-            if (res.get("base_commit"), res.get("head_commit")) != (r["base_commit"], r["change_commit"]):
+            if (res.get("base_commit"), res.get("head_commit"), bool(res.get("ci_fails_on_warnings"))) != \
+                    (r["base_commit"], r["change_commit"], self.warnings_fail):
                 res = None
         if res is None:
             self.p.step(f"live: building the base {r['base_commit'][:8]} and analyzing the head "
                         f"{r['change_commit'][:8]} (replay/replay_case.py)")
             for t in trees + [self.case_dir / "head"]:
                 shutil.rmtree(t, ignore_errors=True)
-            res = replay_case.replay_live(self.case_id, self.repo, r["base_commit"], r["change_commit"], self.work)
+            res = replay_case.replay_live(self.case_id, self.repo, r["base_commit"], r["change_commit"], self.work,
+                                          warnings_fail=self.warnings_fail)
             saved.write_text(json.dumps(res, indent=1, ensure_ascii=False))
         verdict = res.get("verdict", "")
         if not verdict.startswith(("break confirmed", "no break", "setup failure")):
@@ -360,7 +366,9 @@ class Run:
             entry = {"theorem": b["name"], "file": b["file"], "decl": b["key"],
                      "line": (decl_text(src, b["key"]) or {}).get("line"), "attempts": [],
                      # The proof does not parse on the new toolchain (issue #37): said so in the report.
-                     **({"parse_error": True} if details.get(key, {}).get("parse_error") else {})}
+                     **({"parse_error": True} if details.get(key, {}).get("parse_error") else {}),
+                     # It builds, but gives a warning the target's CI fails on (`ci_fails_on_warnings`).
+                     **({"warning": True} if details.get(key, {}).get("warning") else {})}
             report["repairs"].append(entry)
             failed_deps = sorted(d for d in deps.get(b["name"], ()) if d not in repaired)
             if failed_deps:
@@ -389,7 +397,8 @@ class Run:
                               trigger=trigger, toolchain=toolchain,
                               still_stubbed=[k for k, _ in stubbed_now],
                               repaired_before=[short(r) for r in repaired], context_dir=ctx, lsp_tools=lsp,
-                              structured=structured, module=self.modules(cand).module(b["file"]))
+                              structured=structured, module=self.modules(cand).module(b["file"]),
+                              warning=bool(det.get("warning")))
             log_root = self.out / "attempts" / f"{i:02d}-{b['key'][:60]}"
             # 1. The no-model sweep (§3.3 S4): cheap fixes for the common error kinds.
             if self.cfg.get("repair", {}).get("sweep", True) and det.get("kind") in SWEEPABLE:
@@ -482,6 +491,31 @@ class Run:
                 self._restub(cand, b)
         return cand_root
 
+    def remaining_warnings(self, log: Path) -> list[dict] | None:
+        """The warnings the target's CI fails on (`[lean] ci_fails_on_warnings`) in the gate's clean
+        build of the candidate: what CI would still fail on with the bot's patch applied (the stubs'
+        `sorry` warnings aside: the patch carries none). None if the gate built nothing (G0 failed).
+        Display only; the gate does not read warnings."""
+        if not log.is_file():
+            return None
+        root = (self.cfg["lean"].get("repo_lean_root") or "").strip("/")
+        out = []
+        for w in replay_case.ci_warnings(replay_case.parse_diags(log.read_text(errors="replace"))):
+            out.append({"file": f"{root}/{w['file']}" if root else w["file"], "line": w["line"],
+                        "kind": w["kind"], "msg": w["msg"][:600]})
+        return out[:50]
+
+    def theorem_warnings(self, cand: Path, b: dict, out: str) -> list[dict]:
+        """The warnings CI fails on inside the theorem's own declaration, from a build's output: with
+        `[lean] ci_fails_on_warnings`, a repair that leaves one is not done (DESIGN.md §3.6)."""
+        if not self.warnings_fail:
+            return []
+        d = decl_text((cand / b["file"]).read_text(), b["key"])
+        if d is None:
+            return []
+        return [w for w in replay_case.ci_warnings(replay_case.parse_diags(out))
+                if w["file"].endswith(b["file"]) and d["line"] <= w["line"] <= d["end_line"]]
+
     def modules(self, project: Path) -> modpaths.ModulePaths:
         """Module names <-> source paths in a workspace's Lake project (a library may sit under a srcDir)."""
         return modpaths.ModulePaths(project, self.cfg["lean"].get("src_dirs"))
@@ -493,7 +527,9 @@ class Run:
                      {**os.environ, "LEAN_NUM_THREADS": str(self.cfg["lean"]["lean_num_threads"])},
                      timeout=60 * self.cfg["lean"].get("build_timeout_minutes", 90))
         if r.returncode == 0:
-            return True, ""
+            warns = self.theorem_warnings(cand, b, r.stdout + r.stderr)
+            return (False, "\n\n".join(f"line {w['line']}: warning (the repo's CI fails on it): {w['msg']}"
+                                         for w in warns[:5])[:4000]) if warns else (True, "")
         diags = [e for e in replay_case.parse_diags(r.stdout + r.stderr) if e["severity"] == "error"]
         # `#print axioms` checks that gained only `sorryAx` wait on the theorems still stubbed (issue #37);
         # the gate re-checks them. Only they failing, in this file or below it, is a build of this proof.
@@ -510,7 +546,7 @@ class Run:
                      {**os.environ, "LEAN_NUM_THREADS": str(self.cfg["lean"]["lean_num_threads"])},
                      timeout=60 * self.cfg["lean"].get("build_timeout_minutes", 90))
         if r.returncode == 0:
-            return []
+            return self.theorem_warnings(cand, b, r.stdout + r.stderr)
         d = decl_text((cand / b["file"]).read_text(), b["key"])
         errs = [e for e in replay_case.parse_diags(r.stdout + r.stderr)
                 if e["severity"] == "error" and e["file"].endswith(b["file"]) and not replay_case.guard_sorry_only(e["msg"])]
@@ -521,8 +557,9 @@ class Run:
 
     def sweep(self, cand: Path, b: dict) -> tuple[bool, list[dict]]:
         """No-model fixes, at most SWEEP_BUILDS builds: delete a leftover tactic that has no goals,
-        raise maxHeartbeats on a timeout (allowed by G0 and reported), or append a standard closer
-        to unsolved goals. Every change is inside the proof or its `set_option ... in` prefix."""
+        raise maxHeartbeats on a timeout (allowed by G0 and reported), append a standard closer
+        to unsolved goals, or, when the target's CI fails on warnings, use the replacement Lean
+        names for a deprecated lemma. Every change is inside the proof or its `set_option ... in` prefix."""
         tries: list[dict] = []
         done: set[str] = set()
         for _ in range(SWEEP_BUILDS):
@@ -540,6 +577,9 @@ class Run:
             elif e["kind"] == "heartbeats" and "heartbeats" not in done:
                 new = src[:d["start"]] + f"set_option maxHeartbeats {SWEEP_HEARTBEATS} in\n" + src[d["start"]:]
                 action, _ = f"raise maxHeartbeats to {SWEEP_HEARTBEATS}", done.add("heartbeats")
+            elif e["kind"] == "deprecated" and e["line"]:
+                new = rename_deprecated(src, e)
+                action = f"use the replacement Lean names for the deprecated lemma at line {e['line']}"
             elif e["kind"] == "unsolved-goals" and "closer" not in done:
                 new = replace_body(src, b["key"], d["proof"].rstrip() + "\n  " + SWEEP_CLOSER)
                 action, _ = "append a standard closer", done.add("closer")
@@ -776,7 +816,10 @@ class Run:
                                      for e in errs if not check_of(e["file"])][:20],
                     "check_errors": [{**{k: e.get(k) for k in ("file", "line", "msg")}, "module": check_of(e["file"])}
                                      for e in errs if check_of(e["file"])][:20],
-                    "timeouts": [t["file"] for t in a.get("timeouts", [])]}
+                    "timeouts": [t["file"] for t in a.get("timeouts", [])],
+                    # The target's CI fails on warnings (`[lean] ci_fails_on_warnings`): those outside proofs.
+                    **({"ci_warnings": [{k: e.get(k) for k in ("file", "line", "kind", "msg", "decl", "where")}
+                                        for e in a.get("ci_warnings", [])][:50]} if self.warnings_fail else {})}
             if self.live and self.replay.get("verdict", "").startswith("setup failure"):
                 # The head's extracted code does not build: no proof can be repaired against it (§3.3 S1).
                 # One escalation per file, its first errors with their lines.
@@ -959,8 +1002,12 @@ class Run:
                     raise RuntimeError("the accepted candidate's records carry a `sorry` of their own in "
                                        f"{', '.join(g['admissions'][:3])}; not delivering it")
                 report["delivery_diff"] = self.delivery_diff(cand / self.wp, targets)
+                if self.warnings_fail and (left := self.remaining_warnings(self.scratch / "candidate.build.log")) is not None:
+                    report["ci_warnings"] = left
                 self.p.gate_line(report["gate"])
                 self.finish_outcomes(report, g["verdict"])
+            if self.warnings_fail and "ci_warnings" not in report:  # no candidate built: what the analysis saw
+                report["ci_warnings"] = (report.get("live_analysis") or {}).get("ci_warnings", [])
             human = (self.gate_human_fix if self.gate_human_fix is not None else bool(stmt_broken)) and bool(self.fixed)
             if human:
                 t0 = time.time()
@@ -1257,7 +1304,7 @@ def extraction_diff(base: Path, broken: Path, extracted: list[str]) -> str:
     files = [f for f in extracted if not f.endswith("/")]
     read = lambda t: {f: (t / f).read_text() for f in files if (t / f).is_file()}
     return patch.make_diff(read(base), read(broken))
-SWEEPABLE = {"no-goals", "heartbeats", "unsolved-goals"}
+SWEEPABLE = {"no-goals", "heartbeats", "unsolved-goals", "deprecated"}
 SWEEP_BUILDS = 3
 SWEEP_HEARTBEATS = 1000000  # 5x Lean's default; raising it is allowed (G0) and shown in the report
 SWEEP_CLOSER = "all_goals first | omega | simp_all | decide | rfl"
@@ -1374,6 +1421,29 @@ def record_admissions(verdict: dict, records: dict) -> list[str]:
 def stub_lines(diff: str) -> list[str]:
     """Added lines of a unified diff that contain `sorry` (the delivery must never carry a stub)."""
     return [l for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++") and re.search(r"\bsorry\b", l)]
+
+
+def rename_deprecated(src: str, w: dict) -> str:
+    """The sweep's fix for Lean's "`old` has been deprecated: use `new` instead" (a warning the target's
+    CI fails on): on the warned line, `old` as written (in full, or by a shorter suffix such as its
+    last component under `open` or after a dot) becomes `new`, shortened the same way when the two
+    share that prefix. Unchanged if the line does not use the name: the build decides either way."""
+    m = replay_case.DEPRECATED_RE.search(w["msg"])
+    lines = src.split("\n")
+    if not m or not 0 < w["line"] <= len(lines):
+        return src
+    old, new = m.group(1).removeprefix("_root_."), m.group(2).removeprefix("_root_.")
+    parts = old.split(".")
+    line = lines[w["line"] - 1]
+    for i in range(len(parts)):  # the full name first, then shorter suffixes
+        written, prefix = ".".join(parts[i:]), ".".join(parts[:i])
+        repl = new[len(prefix) + 1:] if prefix and new.startswith(prefix + ".") else new
+        # An identifier boundary; a suffix may follow a dot (`h.lemma`, `Nat.lemma` under a namespace).
+        pat = (r"(?<![\w.'!?])" if i == 0 else r"(?<![\w'!?])") + re.escape(written) + r"(?![\w'!?])"
+        if re.search(pat, line):
+            lines[w["line"] - 1] = re.sub(pat, lambda _: repl, line)
+            return "\n".join(lines)
+    return src
 
 
 def delete_tactic_block(src: str, line: int) -> str:

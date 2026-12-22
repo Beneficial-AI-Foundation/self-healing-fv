@@ -34,6 +34,7 @@ class RepairTask:
     strategy: str = "patch"   # patch the old proof, or "fresh": write a new proof from the goal state
     feedback: str = ""        # why the previous attempt failed (build errors, scope violations, give-up)
     module: str = ""          # the file's Lean module (shfv/modpaths.py); "" = derived from `file`
+    warning: bool = False     # the proof builds, but gives a warning the repo's CI fails on
 
 
 @dataclass
