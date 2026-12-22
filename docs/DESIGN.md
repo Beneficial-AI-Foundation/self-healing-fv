@@ -113,7 +113,7 @@ The bot never runs Charon/Aeneas. In replay the extracted code comes from histor
 
 The broken state does not compile, so S2 builds the **stubbed broken state**: the broken state with each failing *theorem proof* replaced by `sorry`, in rounds, until it builds. Definitions are never stubbed, because replacing a definition changes the meaning of everything that uses it.
 
-Theorems whose *statement* no longer elaborates (e.g. Aeneas renamed a type) cannot be repaired without a statement change. They escalate as `statement-must-change`, with a `rename-only` flag when the only difference is a name. A human-approved rename map is Later.
+Theorems whose *statement* no longer elaborates (e.g. Aeneas renamed a type) cannot be repaired without a statement change. They escalate as `statement-must-change`. A `rename-only` flag, for when the only difference is a name, is not built yet: the report's `rename_only` is always null (question 7 in §11). A human-approved rename map is Later.
 
 **Eligibility.** Acceptance is per component (§4.3, decided 2026-11-03). Modules that fail or are blocked in the stubbed broken state (a statement that no longer elaborates, a file-level error, or an import of such a module) form the **excluded region**: their theorems escalate or wait (`blocked-on`), and nothing in them is accepted. The rest is the component, which is eligible only if every frozen declaration in it is observed (§4.4); if not, nothing is attempted. Every broken theorem in the component is attempted, also when others escalate (owner decision, 2026-11-03: usefulness over cost, the per-run cap bounds spend).
 
@@ -178,7 +178,7 @@ Runner limits shape the design. A standard hosted runner has 4 cores, 16 GB RAM,
 - **Decision adapter.** Used for bounded, advisory choices only:
   - which attempt to try first and which model tier (choice);
   - the escalation label for the reviewer (choice);
-  - whether a statement difference is rename-only (predicate);
+  - whether a statement difference is rename-only (predicate; not built yet);
   - ordering escalations by urgency (score);
   - in SCI-1714 mining, whether a commit is a proof break, a fix, or neither (choice).
 
@@ -431,7 +431,7 @@ Every run that does not end with all broken theorems repaired escalates. Per the
 
 | Outcome | Meaning | Main evidence |
 |---|---|---|
-| `statement-must-change` | The old statement no longer elaborates against the new extracted code or dependencies (e.g. a Mathlib or VCVio API change). The `rename-only` flag is set when the only difference is a name. | The old statement, the elaboration error, the rename |
+| `statement-must-change` | The old statement no longer elaborates against the new extracted code or dependencies (e.g. a Mathlib or VCVio API change). A `rename-only` flag, for when the only difference is a name, is not built yet (`rename_only` is null). | The old statement, the elaboration error, the changed signatures of extracted functions named in the errors (`extraction_change`) |
 | `spec-suspect` (V1) | The repair failed, and the agent proved in Lean that the frozen statement is **false**: a proof of its negation (for example, concrete inputs that satisfy its hypotheses but not its conclusion), accepted by the gate like any other proof, with the negated statement matching the frozen fingerprint. Without such a proof the outcome stays `proof-hard`, and the agent's suspicion is shown only as advisory text. | The checked refutation |
 | `extraction-setup` (live) | The extracted code does not build at the head. (An extraction-consistency check that did not pass on the SHA is a silent skip, not an escalation: §3.3 S1.) | The build errors, one entry per file |
 | `proof-hard` | The budget ran out with no evidence against the statement. | The last goal state, an attempt summary |
@@ -802,7 +802,7 @@ Each question is answered by a measurement or an early prototype, not by more de
 **Design choices to revisit with data (V1)**
 
 6. **Frozen set.** How often does the strict frozen set (§4.2) over-escalate, for example when humans change internal helper lemma statements? Would freezing only spec theorems be safe enough?
-7. **Renames.** How many `statement-must-change` escalations are `rename-only`? That decides whether a human-approved rename map (Later) is worth building.
+7. **Renames.** How many `statement-must-change` escalations are `rename-only`? That decides whether a human-approved rename map (Later) is worth building. The flag that would count them is not built yet, so for now this is read off `extraction_change` by hand.
 8. **Tools.** Does the `lsp` profile beat `minimal` per dollar (§7.3)?
 9. **Decision models.** Does the Decisions API beat the rules on routing and labels, and is its confidence calibrated (§3.5)? It is in public beta, so its availability is also a risk.
 10. **Differential tests.** For curve25519-dalek: how do we map a broken theorem to its Rust function (through Aeneas names), and generate valid inputs for its types (field elements, scalars, points)?
