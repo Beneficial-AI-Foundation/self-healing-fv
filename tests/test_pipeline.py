@@ -187,6 +187,7 @@ def test_success_in_dependency_order(toy_case, monkeypatch):
     assert agent.calls[1][1] == ["double_spec"] and agent.calls[1][2] == []  # prompt context is accurate
     assert rep["gate"]["verdict"] == "accepted", rep["gate"]
     assert rep["gate"]["reference"] == "base"  # replay keeps the base as the reference (§4.9)
+    assert "replay_verdict" in rep and rep["replay_verdict"] == toy_case["replay"].get("verdict")
     assert outcomes(rep) == {"double_spec": "repaired", "double_even": "repaired"}
     assert rep["verdict"] == "accepted"
     assert rep["audit"]["outcome"] == "no-change", rep["audit"]  # only extracted code and proofs changed
@@ -439,6 +440,15 @@ def test_compare_never_runs_without_recorded_input_hashes(toy_case, monkeypatch)
     rep, _, _ = run_case(toy_case, monkeypatch, GOOD, "emptyhashes", expect_error=True)
     assert rep["error"]["outcome"] == "gate-unavailable", rep["error"]
     assert "no input hashes were recorded" in rep["error"]["detail"]
+
+
+def test_a_config_without_lean_num_threads_runs_with_the_default(toy_case, monkeypatch):
+    """Docs audit 2026-12-21: the gate, doctor and bump default it to 8, the pipeline raised KeyError."""
+    import sys
+    monkeypatch.setattr(sys.modules[__name__], "CONFIG", CONFIG.replace("lean_num_threads = 4\n", ""))
+    rep, agent, run = run_case(toy_case, monkeypatch, GOOD, "nothreads")
+    assert run.cfg["lean"]["lean_num_threads"] == 8 and agent.calls
+    assert rep["verdict"] == "accepted", rep.get("error")
 
 
 def test_a_broken_state_that_could_not_be_fingerprinted_stops_before_any_attempt(toy_case, monkeypatch, tmp_path):
@@ -1025,3 +1035,13 @@ def test_the_delivery_checks_record_facts_for_an_own_sorry():
     assert pipeline.record_admissions(v, {**clean, "h": {"sorry_sources": ["h"]}}) == ["h"]
     assert pipeline.record_admissions(v, {**clean, "T": {"sorry_sources": ["L"]}}) == []  # inherited, not its own
     assert pipeline.record_admissions({**v, "verdict": "rejected"}, {"T": {"sorry_sources": ["T"]}}) == []
+
+
+@pytest.mark.parametrize("extra,want", [
+    ({"replay_verdict": "no break: broken state builds green"}, "no-break"),  # docs audit 2026-12-21
+    ({"live_analysis": {"verdict": "no break: the head builds"}}, "no-break"),
+    ({"replay_verdict": "break confirmed"}, "escalated"),
+    ({"replay_verdict": "no break: broken state builds green", "error": {"outcome": "x"}}, "failed"),
+])
+def test_overall_no_break_for_replays_and_live_runs(extra, want):
+    assert pipeline.overall({"repairs": [], "escalations": [], **extra}) == want

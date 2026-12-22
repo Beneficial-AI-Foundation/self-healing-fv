@@ -16,7 +16,7 @@ on:
       pr: {type: string, required: true, description: "The PR number (empty: nothing to do, e.g. a fork's PR)"}
       runner: {type: string, default: ubuntu-latest}
       agent: {type: boolean, default: true}
-      per_run_usd: {type: string, default: "15"}
+      per_run_usd: {type: string, default: ""}  # empty: the target config's [budget] per_run_usd
       per_run_minutes: {type: string, default: "120"}
       # Keyless model access (WIF, docs/ACTIONS.md "Keyless model access"): your Claude Console federation
       # rule. Not secrets. Also grant `id-token: write` to the calling job. Set: the run uses WIF only,

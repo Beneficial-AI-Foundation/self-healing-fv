@@ -20,9 +20,9 @@ on:
         required: false
         default: ""
       per_run_usd:
-        description: "Per-run cost cap, USD (API-equivalent, from token counts)"
-        required: true
-        default: "15"
+        description: "Per-run cost cap, USD (API-equivalent, from token counts; empty: the target config's [budget] per_run_usd)"
+        required: false
+        default: ""
       per_run_minutes:
         description: "Per-run deadline, minutes (preparation, attempts, builds, gate)"
         required: true
@@ -47,7 +47,7 @@ on:
       artifact: {type: string, required: true, description: "Name of the run-record artifact"}
       agent: {type: boolean, default: true}
       model: {type: string, default: ""}
-      per_run_usd: {type: string, default: "15"}
+      per_run_usd: {type: string, default: ""}  # empty: the target config's [budget] per_run_usd
       per_run_minutes: {type: string, default: "300"}
       runner: {type: string, default: self-healing-fv}
       # From pr-repair.yml, which a target repo calls on its own PRs (the run is then the target's):
@@ -116,7 +116,7 @@ jobs:
           fi
           echo "CASE_DIR=$case_dir" >> "$GITHUB_ENV"
           [[ "$MODEL" =~ ^[a-z0-9.-]*$ ]] || { echo "::error::bad model: $MODEL"; exit 1; }
-          [[ "$PER_RUN_USD" =~ ^[0-9]+(\.[0-9]+)?$ && "$PER_RUN_MINUTES" =~ ^[0-9]+$ ]] || {
+          [[ ( -z "$PER_RUN_USD" || "$PER_RUN_USD" =~ ^[0-9]+(\.[0-9]+)?$ ) && "$PER_RUN_MINUTES" =~ ^[0-9]+$ ]] || {
             echo "::error::caps must be numbers"; exit 1; }
           mkdir -p "$RUNNER_TEMP/stats"
           echo "STATS=$RUNNER_TEMP/stats" >> "$GITHUB_ENV"
@@ -306,7 +306,8 @@ jobs:
           else
             args=(--case "$CASE")
           fi
-          args+=(--per-run-usd "$PER_RUN_USD" --per-run-minutes "$PER_RUN_MINUTES" --label actions --runs "$SHFV_RUNS")
+          [ -z "$PER_RUN_USD" ] || args+=(--per-run-usd "$PER_RUN_USD")  # empty: the target config's cap
+          args+=(--per-run-minutes "$PER_RUN_MINUTES" --label actions --runs "$SHFV_RUNS")
           if [ "$AGENT" = "true" ] && [ -n "$ANTHROPIC_FEDERATION_RULE_ID" ] && [ -n "$ANTHROPIC_ORGANIZATION_ID" ]; then
             args+=(--auth wif)  # WIF only: a rule that refuses the job fails the run, it never falls back to the key
           elif [ "$AGENT" = "true" ]; then

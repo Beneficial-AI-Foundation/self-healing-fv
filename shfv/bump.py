@@ -859,9 +859,11 @@ def now_in_aeneas(proj: Path, trusted: list[str], upstream: dict) -> list[dict]:
     out = []
     for rel in trusted:
         p = proj / rel
-        if p.is_file():
-            out += [{"file": rel, "rust": n, "upstream": kind[n]}
-                    for n in RUST_FUN.findall(p.read_text(errors="replace")) if n in kind]
+        # An entry ending in `/` protects a directory (dalek's ForHumans/Specs/External/), as in the gate.
+        files = sorted(p.rglob("*.lean")) if rel.endswith("/") and p.is_dir() else [p] if p.is_file() else []
+        for f in files:
+            out += [{"file": str(f.relative_to(proj)), "rust": n, "upstream": kind[n]}
+                    for n in RUST_FUN.findall(f.read_text(errors="replace")) if n in kind]
     return out
 
 

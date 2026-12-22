@@ -110,7 +110,7 @@ A typical run takes 10–20 minutes. Most of that is building and fingerprinting
 | `--repo PATH` | The local clone of the target repo. Default: `~/baif/<repo name>`. With `--base`/`--head`, `--target` defaults to the config whose `github` is this clone's origin, so pass `--repo` (or `--target`). |
 | `--replay-record PATH` | Use this replay record instead of `data/replay/<repo>/<sha8>.json`. |
 | `--work PATH` | Where the replay workspaces and build products live. Default: `$SHFV_WORK`, else `~/baif/shfv-work/`. |
-| `--runs PATH` | Where reports are written: `<runs>/<case>/<run id>/`. Default: `runs/`. |
+| `--runs PATH` | Where reports are written: `<runs>/<case>/<run id>/`. Default: `$SHFV_RUNS`, else `~/baif/shfv-runs` (outside this repo and not inside the workspaces, as `doctor` checks). Records made before 2026-12-22 are in `runs/` in this repo. |
 
 ### Recipes
 
@@ -165,11 +165,11 @@ uv run shfv repair --target dalek-lean-verify --base origin/master --head FETCH_
 ```
 GH_TOKEN=$(gh auth token) uv run shfv bump --target spqr --repo <clone> --check      # detect only
 GH_TOKEN=$(gh auth token) uv run shfv bump --target spqr --repo <clone> --lean-threads 6 --per-run-usd 30
-uv run shfv bump-comment runs/bump/*/bump.json > issue-comment.md                     # one run, several targets
+uv run shfv bump-comment ~/baif/shfv-runs/bump/*/bump.json > issue-comment.md                     # one run, several targets
 ```
 
 - The bump is a new branch `shfv/aeneas-<tag>` in a worktree under `--work`; the clone's checkout and its other branches are not touched. It pushes nothing and posts nothing.
-- Steps, each with its command, exit status, time and log tail, go to `<out>/bump.json` (default `runs/bump/<target>-<time>/`), with the full log in `bump.log`. Then `pr-body.md` and `issue-comment.md`; the repair's own run is under `<out>/runs/`.
+- Steps, each with its command, exit status, time and log tail, go to `<out>/bump.json` (default `<runs>/bump/<target>-<time>/`, with `<runs>` as for `--runs`), with the full log in `bump.log`. Then `pr-body.md` and `issue-comment.md`; the repair's own run is under `<out>/runs/`.
 - The token only reads Aeneas releases; it, the target adapter's key (`ANTHROPIC_API_KEY` for `claude-code`) and its WIF settings leave the environment before the target's scripts run. With `--auth api-key` the key goes to the repair alone; with `--auth wif` or `auto`, `shfv bump` keeps the WIF token file fresh and each repair gets only the file and the IDs.
 - `[[bump.dependencies]]` move first: a BAIF library (`target`, e.g. elliptic-curve for dalek) is bumped and repaired in its own clone under `--work`, also with `--no-repair`; an outside one (`lean_tag`, e.g. VCVio) moves to its tag for the new Lean. Each library gets its own `pr-body.md` under `<out>/deps/<target>/` and a row in `issue-comment.md`.
 - dalek (`--target curve25519-dalek`) needs a clone of upstream `dalek-cryptography/curve25519-dalek`, and on macOS GNU sed first on PATH (`PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"`).
@@ -255,7 +255,7 @@ runs/<repo>-<sha8>/
   run-<run id>/context/      read-only context for the agent (the extraction diff)
 ```
 
-`runs/` and the work folder are not committed to git. Run records contain model transcripts, so review them before sharing.
+The run records and the work folder live outside this repo by default; `runs/` (older records) is not committed to git. Run records contain model transcripts, so review them before sharing.
 
 ### Checking older runs with the tripwire
 

@@ -38,7 +38,7 @@ gh run download <run id> -R Beneficial-AI-Foundation/self-healing-fv     # fetch
 | `case` | `dalek-lean-verify/e65b46d0` | `<repo>/<sha8>`, as in `data/replay/` |
 | `agent` | off | Off: the no-model sweep only (`--no-agent`), and the job never sees the key. On: the agent runs on the `ANTHROPIC_API_KEY` secret (a dispatched replay has no WIF inputs; callers can pass them, see "Keyless model access"). |
 | `model` | the target config's | e.g. `claude-sonnet-5-5` |
-| `per_run_usd` | `15` | Per-run cost cap (`--per-run-usd`), API-equivalent from token counts. Until the metering proxy exists (§9.5), it is Claude Code's own enforcement plus the pipeline's accounting, not a hard limit. |
+| `per_run_usd` | empty | Per-run cost cap (`--per-run-usd`), API-equivalent from token counts. Empty: the target config's `[budget] per_run_usd`. Until the metering proxy exists (§9.5), it is Claude Code's own enforcement plus the pipeline's accounting, not a hard limit. |
 | `per_run_minutes` | `300` | Per-run deadline (`--per-run-minutes`), from the start of preparation |
 | `runner` | `ubuntu-latest` | Runner label. A dalek replay needs the larger runner `self-healing-fv` (8 cores, 32 GB, 300 GB SSD; see Pilot results) |
 | `upload_transcripts` | off | Also upload the agent's raw transcripts in the run record. Off by default because anyone can download a public repo's artifacts (see "What a run produces"). |
@@ -63,6 +63,8 @@ The larger runner `self-healing-fv` stopped taking this repo's jobs after the re
 
 **When it runs:** on manual dispatch only. The daily `schedule` trigger is parked until there is a multi-repo need; a dispatch without `ref` does what a scheduled run would.
 
+**Status (2026-12-22): parked.** It has not run since target repos started calling `pr-repair.yml` on their own PRs, which is the path in use. Its PR selection (`select` in `shfv/live.py`) is not kept in step with `pr-repair.yml`'s (`select_pr`); they differ on drafts (pr-repair runs them, decided 2026-11-02; live skips them), forks (live runs a trusted author's fork; pr-repair never does), the `no-self-heal` label (only pr-repair honors it) and proof-only PRs (live runs them; pr-repair skips them). Align it with `select_pr` before using it again.
+
 **What it picks** (`shfv live-select`, `shfv/live.py`), for each target config with `[live] enabled = true` (dalek, SPQR and libsignal-verify):
 
 | Rule | Why |
@@ -76,7 +78,7 @@ The larger runner `self-healing-fv` stopped taking this repo's jobs after the re
 
 The `select` job's summary lists every open PR it looked at and the reason it was or was not run.
 
-**How each picked PR runs:** `live.yml` calls `replay.yml` with the target, the PR's base and head SHAs, and `refs/pull/<n>/head` to fetch (which also serves PRs from forks). One at a time (`max-parallel: 1`), and one `live` workflow at a time. Everything else is the replay job above: the same runner setup, bubblewrap, key handling, resource sampler and replay store cache (keyed on the head). By default the agent is on, with a $15 per-run cap and 300 minutes; the runner is the target's `[live] runner`, with no input to override it. SPQR and dalek-lean-verify name `self-healing-fv`, the 8-core runner, which no longer takes this repo's jobs ("Aeneas updates" above): a dispatch on them waits in the queue until that is fixed or the config changes. libsignal-verify uses `ubuntu-latest`.
+**How each picked PR runs:** `live.yml` calls `replay.yml` with the target, the PR's base and head SHAs, and `refs/pull/<n>/head` to fetch (which also serves PRs from forks). One at a time (`max-parallel: 1`), and one `live` workflow at a time. Everything else is the replay job above: the same runner setup, bubblewrap, key handling, resource sampler and replay store cache (keyed on the head). By default the agent is on, with a $15 per-run cap and 300 minutes; the runner is the target's `[live] runner`, with no input to override it. Every target uses `ubuntu-latest` for now: the 8-core runner `self-healing-fv` no longer takes this repo's jobs ("Aeneas updates" above). When an org owner lets its runner group serve this public repo, switch dalek-lean-verify (and SPQR, curve25519-dalek) back.
 
 **What it uploads:**
 - **`live-<target>-<head8>`**: the run record (`report.json`, `report.md`, each attempt's prompt; transcripts only with the `upload_transcripts` input). `report.md` is what shadow mode would post. The name is also the "already run" marker.
@@ -98,7 +100,7 @@ gh workflow run live.yml -R Beneficial-AI-Foundation/self-healing-fv -f agent=fa
 | `ref` | – | A branch, tag or SHA of the target to run on, instead of picking PRs. It need not be a PR, and the author, draft, Lean-check and already-run rules do not apply. The base is the default branch, or the PR's base if the ref is an open PR's head. |
 | `skip_checks` | off | With `ref`: run even if the extraction check did not pass on it |
 | `agent` | on | Off: the no-model sweep only |
-| `per_run_usd`, `per_run_minutes` | `15`, `300` | Per-run caps, as for a replay |
+| `per_run_usd`, `per_run_minutes` | empty, `300` | Per-run caps, as for a replay (an empty `per_run_usd` is the target config's) |
 | `max_runs` | `2` | PRs to run at most |
 | `upload_transcripts` | off | Also upload the agent's raw transcripts, as for a replay |
 
@@ -177,7 +179,7 @@ jobs:
     with:
       target: spqr
       pr: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr }}
-      per_run_usd: "15"   # optional: the per-run cost cap, USD (the default); per_run_minutes: "120"
+      # per_run_usd: "15"   # optional: overrides the target config's [budget] per_run_usd; per_run_minutes: "120"
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```

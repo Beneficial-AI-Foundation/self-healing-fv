@@ -3,6 +3,8 @@
 # shfv/live.py), runs the pipeline on each head against its merge-base with the PR's base, and
 # uploads report.json and report.md as artifacts. It runs in this repo only: it posts nothing to any
 # target repo and needs no permission there (the targets are public). How to use it: docs/ACTIONS.md.
+# Parked (2026-12-22): pr-repair.yml, called by the targets on their own PRs, is the path in use, and
+# this workflow's PR selection (shfv/live.py `select`) differs from it; align them before using it again.
 name: live
 
 on:
@@ -26,9 +28,9 @@ on:
         type: boolean
         default: true
       per_run_usd:
-        description: "Per-run cost cap, USD (API-equivalent, from token counts)"
-        required: true
-        default: "15"
+        description: "Per-run cost cap, USD (API-equivalent, from token counts; empty: the target config's [budget] per_run_usd)"
+        required: false
+        default: ""
       per_run_minutes:
         description: "Per-run deadline, minutes"
         required: true

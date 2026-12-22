@@ -29,7 +29,7 @@ from pathlib import Path
 from . import provenance, wif
 from . import report as report_mod
 from .agents import ADAPTERS
-from .pipeline import BOT_REPO, ROOT, WORK, Run, agent_budget, check_capabilities, fmt_s
+from .pipeline import BOT_REPO, ROOT, RUNS, WORK, Run, agent_budget, check_capabilities, fmt_s
 EXAMPLES = ROOT / "docs" / "examples" / "reports"
 
 
@@ -179,6 +179,38 @@ def layout_check(clone: Path, cfg: dict) -> bool:
     return not res["problems"]
 
 
+RETIRED_RUNNERS = {"self-healing-fv": "the larger runner no longer serves this repo (CONFIG.md section 9)"}
+
+
+def config_checks(name: str, cfg: dict, repos: dict, targets: Path) -> list[tuple[str, str]]:
+    """What `doctor` can check in the target config alone (docs audit 2026-12-21): the
+    `mining/repos.json` entry live runs and bumps read, `[live]` and `[bump]`. (mark, message), mark
+    ✗ when a live run or a bump would fail, ⚠ when it would misbehave."""
+    out = []
+    entry = repos.get(name)
+    if entry is None:
+        out.append(("✗", f"mining/repos.json has no \"{name}\" entry: live runs and bumps need it for a change's cause"))
+    elif entry.get("lean_root", "").strip("/") != cfg["lean"].get("repo_lean_root", "").strip("/"):
+        out.append(("✗", f"mining/repos.json \"{name}\" has lean_root \"{entry.get('lean_root', '')}\", the config "
+                         f"repo_lean_root \"{cfg['lean'].get('repo_lean_root', '')}\": they must be equal"))
+    else:
+        out.append(("✓", f"mining/repos.json entry \"{name}\""))
+    if (live := cfg.get("live")) is not None:
+        if not live.get("lean_check"):
+            out.append(("✗" if live.get("enabled") else "⚠",
+                        "[live] has no lean_check: pr-repair.yml" + (" and live.yml" if live.get("enabled") else "")
+                        + " skip every PR"))
+        if why := RETIRED_RUNNERS.get(live.get("runner", "")):
+            out.append(("⚠", f"[live] runner \"{live['runner']}\": {why}, so live.yml's runs on it queue"))
+    if (bump := cfg.get("bump")) is not None:
+        if why := RETIRED_RUNNERS.get(bump.get("runner", "")):
+            out.append(("⚠", f"[bump] runner \"{bump['runner']}\": {why}, so the weekly update queues"))
+        for d in bump.get("dependencies", []):
+            if (t := d.get("target")) and not (targets / f"{t}.toml").is_file():
+                out.append(("✗", f"[bump] dependency {d.get('package')}: no target config targets/{t}.toml"))
+    return out
+
+
 DOCTOR_TIMEOUT = 180
 DOCTOR_TAIL = 20
 
@@ -200,7 +232,7 @@ def check_line(label: str, r) -> str:
     return "\n".join([head] + [f"    {ln}" for ln in lines])
 
 
-def doctor(config: Path, repo: Path | None = None, work: Path = WORK, runs: Path = ROOT / "runs",
+def doctor(config: Path, repo: Path | None = None, work: Path = WORK, runs: Path = RUNS,
            adapter: str | None = None) -> int:
     """Check what a run needs before spending anything (review finding 16), for the target's agent
     adapter or the one given."""
@@ -229,6 +261,10 @@ def doctor(config: Path, repo: Path | None = None, work: Path = WORK, runs: Path
             continue
         ok &= r.returncode == 0
         print(check_line(label, r))
+    repos = json.loads((ROOT / "mining" / "repos.json").read_text())
+    for mark, msg in config_checks(config.stem, cfg, repos, config.parent):
+        ok &= mark != "✗"
+        print(f"{mark} {msg}")
     print(f"{'✓' if clone.is_dir() else '✗'} target clone: {clone}" + ("" if clone.is_dir() else " (pass --repo to shfv repair)"))
     print(f"{'✓' if work.is_dir() else '•'} replay workspaces: {work}" + ("" if work.is_dir() else " (created on first run)"))
     for w in location_warnings(work, runs, [clone]):
@@ -259,7 +295,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--repo", type=Path, help="local clone of the target repo (default: ~/baif/<github name>)")
     r.add_argument("--work", type=Path, default=WORK,
                    help=f"replay workspaces (default: $SHFV_WORK or {WORK}; keep it outside this repo and the clones)")
-    r.add_argument("--runs", type=Path, default=ROOT / "runs")
+    r.add_argument("--runs", type=Path, default=RUNS,
+                   help=f"run records (default: $SHFV_RUNS or {RUNS}; keep it outside this repo and the clones)")
     r.add_argument("--attempt-anyway", action="store_true",
                    help="also run the agent on theorems whose statement no longer type-checks (demo; §3.3 S2 "
                         "escalates them without an attempt)")
@@ -273,8 +310,8 @@ def main(argv: list[str] | None = None) -> int:
                         "not to builds or the gate (CI, DESIGN.md §9.3); wif, keyless Workload Identity "
                         "Federation from GitHub Actions (ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, "
                         "optional ANTHROPIC_WORKSPACE_ID and ANTHROPIC_SERVICE_ACCOUNT_ID, and a job with "
-                        "id-token: write; claude-code only); or auto: wif when configured and working, else "
-                        "the API key")
+                        "id-token: write; claude-code only); or auto: wif when its variables are set (a failure "
+                        "is then an error, never a fall back to the key), else the API key")
     r.add_argument("--allow-unenforced-caps", action="store_true",
                    help="run an adapter that cannot enforce a configured turn or dollar cap (e.g. codex) instead of "
                         "refusing; the report records which caps were not enforced")
@@ -293,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--agent", choices=sorted(ADAPTERS), help="agent adapter to check (default: the target config's)")
     d.add_argument("--repo", type=Path, help="local clone of the target repo (default: ~/baif/<github name>)")
     d.add_argument("--work", type=Path, default=WORK)
-    d.add_argument("--runs", type=Path, default=ROOT / "runs")
+    d.add_argument("--runs", type=Path, default=RUNS)
     e = sub.add_parser("export", help="copy runs' reports into docs/examples/reports with an index")
     e.add_argument("runs", type=Path, nargs="+", help="run directories (runs/<case>/<run id>)")
     e.add_argument("--to", type=Path, default=EXAMPLES)
@@ -350,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
     bu.add_argument("--lean-threads", type=int, help="LEAN_NUM_THREADS for the build and the repair")
     bu.add_argument("--work", type=Path, default=WORK)
     bu.add_argument("--out", type=Path, help="where bump.json, pr-body.md and issue-comment.md go "
-                    "(default: runs/bump/<target>-<UTC time>)")
+                    "(default: <$SHFV_RUNS or ~/baif/shfv-runs>/bump/<target>-<UTC time>)")
     bu.add_argument("--no-agent", action="store_true", help="the repair's no-model sweep only")
     bu.add_argument("--auth", choices=["login", "api-key", "wif", "auto"], default="login",
                     help="the repair agent's authentication, as for repair; the key and the WIF settings are "
@@ -364,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "bump":
         from . import bump
-        out = a.out or ROOT / "runs" / "bump" / f"{a.target}-{provenance.now().strftime('%Y%m%dT%H%M%SZ')}"
+        out = a.out or RUNS / "bump" / f"{a.target}-{provenance.now().strftime('%Y%m%dT%H%M%SZ')}"
         return bump.main(a.target, a.repo, a.base, a.to, a.work, out, a.check, a.no_repair, a.per_run_usd,
                          a.lean_threads, ["--no-agent"] if a.no_agent else [], a.auth)
     if a.cmd == "bump-comment":

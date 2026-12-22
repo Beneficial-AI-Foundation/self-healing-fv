@@ -74,7 +74,7 @@ Needs a clone of the target, `elan`, `uv` (CLI.md section 1). No model is called
 uv run shfv doctor --config targets/<name>.toml --repo <clone>
 ```
 
-Fix every ✗; read every ⚠ (CONFIG.md section 11). `doctor` does not check `[live]`, `[bump]`, `[prices]` or the mining entry.
+Fix every ✗; read every ⚠ (CONFIG.md section 11). `doctor` checks that the mining entry exists and matches, and the basics of `[live]` and `[bump]`; it does not check the check names, the `[bump]` commands or `[prices]`.
 
 Then run the live path once, with no agent, on a recent commit that changed a pin or the extracted code (`python3 mining/mine_history.py --config <name> --repo <clone> --out /tmp/<name>.jsonl` lists them, as does `data/mined/<name>.jsonl` if it exists), or on any commit, to see a `no-break`:
 
@@ -82,7 +82,7 @@ Then run the live path once, with no agent, on a recent commit that changed a pi
 uv run shfv repair --target <name> --repo <clone> --base <parent sha> --head <sha> --no-agent
 ```
 
-It builds the head, finds what broke, runs the gate and writes `runs/<name>/live-<head8>/<run id>/report.md`. What to look for: the audit names statement changes you expect and no files you consider proofs as protected; `gate-unavailable` with reasons (a check module, a root module with no file) means the config is wrong, not the proofs. CLI.md section 8 has the troubleshooting table. Then open a PR here with the mining entry and the config.
+It builds the head, finds what broke, runs the gate and writes `~/baif/shfv-runs/<name>-live-<head8>/<run id>/report.md` (or under `$SHFV_RUNS`). What to look for: the audit names statement changes you expect and no files you consider proofs as protected; `gate-unavailable` with reasons (a check module, a root module with no file) means the config is wrong, not the proofs. CLI.md section 8 has the troubleshooting table. Then open a PR here with the mining entry and the config.
 
 ## 4. The federation rule (keyless model access)
 

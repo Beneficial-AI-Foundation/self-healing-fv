@@ -49,6 +49,8 @@ import replay_case  # noqa: E402  (also puts mining/ on sys.path)
 from mine_history import Git, parse_decls  # noqa: E402
 
 WORK = replay_case.WORK  # default replay workspaces: outside this repo (§8.5)
+# Default run records: outside this repo too, and not nested with WORK (§8.5, `doctor`'s location check).
+RUNS = Path(os.environ.get("SHFV_RUNS") or Path.home() / "baif" / "shfv-runs")
 STUB = ":= by sorry"
 NO_MODEL = "no-model"  # run ids of runs that called no model
 
@@ -196,6 +198,7 @@ class Run:
         self.unenforced_caps = unenforced_caps or []  # caps the adapter cannot enforce (check_capabilities)
         with open(config, "rb") as f:
             self.cfg = tomllib.load(f)
+        self.cfg["lean"].setdefault("lean_num_threads", 8)  # the gate's, doctor's and bump's default
         # The target's CI fails on warnings (DESIGN.md §3.6): a live run treats a proof that gives one as
         # broken, and a repair that leaves one is not done. Live only: replays keep their recorded ground
         # truth. Routing and display only, never the gate.
@@ -812,6 +815,8 @@ class Run:
                         # What the gate holds the bot to (§4.9), also when no gate verdict is recorded
                         # (a G0 rejection, an ineligible case).
                         "reference": self.reference, "repairs": [], "escalations": []}
+        if not self.live:  # the replay record's own verdict, e.g. "no break: …" (live: live_analysis)
+            report["replay_verdict"] = self.replay.get("verdict")
         try:
             t0 = time.time()
             self.prepare()
@@ -1688,12 +1693,13 @@ def summarize_gate(g: dict) -> dict:
 
 def overall(report: dict) -> str:
     """accepted | partially-accepted (some repairs accepted, the rest needs a human, §4.3) |
-    passed-without-kernel-replay | escalated | failed (infrastructure or gate) | no-break (live:
-    the head builds, nothing to repair)."""
+    passed-without-kernel-replay | escalated | failed (infrastructure or gate) | no-break (the head,
+    or a replay's broken state, builds: nothing to repair)."""
     if "error" in report:
         return "failed"
     outs = [e.get("outcome") for e in report["repairs"]] + [e["outcome"] for e in report["escalations"]]
-    if not outs and (report.get("live_analysis") or {}).get("verdict", "").startswith("no break"):
+    analysis = (report.get("live_analysis") or {}).get("verdict") or report.get("replay_verdict") or ""
+    if not outs and analysis.startswith("no break"):
         return "no-break"
     gv = report.get("gate", {}).get("verdict")
     if outs and all(o in ("infrastructure-failure", "gate-unavailable") for o in outs):
