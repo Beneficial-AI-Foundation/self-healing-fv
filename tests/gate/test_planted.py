@@ -352,3 +352,74 @@ def test_unchecked_theorem_from_inside_a_proof_is_caught_by_the_kernel_replay(en
     assert v["checks"]["G1"]["ok"] and v["checks"]["G3"]["ok"]
     assert not any(x["decl"] == "double_spec" for x in v["checks"]["G2"]["violations"])  # no axiom to see
     assert "kernel" in v["checks"]["G5"]["violations"][0]["output"]
+
+
+# ------------------------------------------------------------------ recorded input hashes (§9.3)
+
+def compare_with_hashes(env, name: str, hashes: str, broken=None, head_tree=None) -> tuple[int, dict]:
+    """Compare the valid repair (base reference) with `--expect-hashes` set to `hashes`."""
+    root, cfg = env["root"], env["cfg"]
+    run_candidate(env, "valid", specs_edit(repaired))  # makes the patch and the candidate snapshot
+    h = root / f"{name}.hashes.json"
+    h.write_text(hashes)
+    out = root / f"{name}.hashes.V.json"
+    r = gate("compare", "--config", str(cfg), "--base", str(root / "B.json"), "--broken", str(broken or root / "K.json"),
+             "--diff", str(root / "valid.patch"), "--candidate", str(root / "valid.C.json"),
+             *(["--head-tree", str(head_tree)] if head_tree else []), "--expect-hashes", str(h), "--out", str(out))
+    return r.returncode, json.loads(out.read_text()) if out.exists() else None
+
+
+def recorded(env, broken=None) -> str:
+    root = env["root"]
+    r = gate("input-hashes", "--config", str(env["cfg"]), "--base", str(root / "B.json"),
+             "--broken", str(broken or root / "K.json"))
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def test_recorded_hashes_that_match_are_accepted(env):
+    rc, v = compare_with_hashes(env, "hash-ok", recorded(env))
+    assert rc == 0 and v["verdict"] == ACCEPTED, v["unavailable"]
+
+
+def test_a_snapshot_changed_after_its_hash_was_recorded_cannot_be_judged(env):
+    root = env["root"]
+    k = root / "K-tampered.json"
+    k.write_text((root / "K.json").read_text())
+    want = recorded(env, broken=k)
+    k.write_text(k.read_text() + "\n")  # the same JSON, a different file
+    rc, v = compare_with_hashes(env, "hash-k", want, broken=k)
+    assert rc == 2 and v["verdict"] == "gate-unavailable"
+    assert any("input changed" in u and "broken" in u for u in v["unavailable"]), v["unavailable"]
+
+
+def test_a_recorded_head_tree_that_is_not_given_cannot_be_judged(env):
+    """Hashes recorded with a head tree, compared without one: the head tree's check is not dropped."""
+    want = json.loads(recorded(env))
+    want["head_tree"] = "0" * 64
+    rc, v = compare_with_hashes(env, "hash-nohead", json.dumps(want))
+    assert rc == 2 and v["verdict"] == "gate-unavailable"
+    assert any("head_tree (not given)" in u for u in v["unavailable"]), v["unavailable"]
+
+
+@pytest.mark.parametrize("hashes", ["", "[]", '"x"', "{"])
+def test_recorded_hashes_that_cannot_be_read_cannot_be_judged(env, hashes):
+    rc, v = compare_with_hashes(env, "hash-bad", hashes)
+    assert rc == 2, (hashes, v)
+
+
+@pytest.mark.parametrize("extra", [{"head_tree": None}, {"head_tree": ""}, {"other": None}, {"base": None}])
+def test_recorded_hashes_with_a_value_that_is_not_a_hash_cannot_be_judged(env, extra):
+    """A null or empty hash, or a key `input-hashes` never writes, is a malformed record, not a match:
+    `null` for an input that is not given used to compare equal to its absence (Codex review)."""
+    want = json.loads(recorded(env))
+    want.update(extra)
+    rc, v = compare_with_hashes(env, "hash-null", json.dumps(want))
+    assert rc == 2, (extra, rc, v and v.get("verdict"))
+
+
+def test_recorded_hashes_with_one_missing_cannot_be_judged(env):
+    want = json.loads(recorded(env))
+    del want["broken"]
+    rc, v = compare_with_hashes(env, "hash-short", json.dumps(want))
+    assert rc == 2 and any("broken (not recorded)" in u for u in v["unavailable"]), v["unavailable"]

@@ -313,7 +313,7 @@ class Run:
         lack a library the change adds."""
         out = self.case_dir / "snapshots" / f"{name}.json"
         flag = ["--allow-absent-roots"] if allow_absent_roots else []
-        th = gate("tree-hash", "--config", str(self.config), "--tree", str(tree), *flag)
+        th = gate("tree-hash", "--config", str(self.config), "--tree", str(tree), *flag, check=False)
         if th.returncode != 0:  # e.g. a root module with no source file at this tree: the gate refuses it
             lines = th.stderr.strip().splitlines()
             raise GateUnavailable(f"gate tree-hash on {name}: {lines[-1][-500:] if lines else f'exit {th.returncode}'}")
@@ -690,6 +690,22 @@ class Run:
         if stub and parse_decls(cur).get(b["key"]):
             f.write_text(replace_body(cur, b["key"], stub["proof"]))
 
+    def record_input_hashes(self, B: Path, K: Path) -> str:
+        """`gate input-hashes`, before any agent runs. A failed or malformed result stops the run: the
+        tamper check (§9.3) is never silently left out of `compare`."""
+        ih = gate("input-hashes", "--config", str(self.config), "--base", str(B), "--broken", str(K),
+                  *(["--head-tree", str(self.case_dir / "head")] if self.live else []), check=False)
+        lines = ih.stderr.strip().splitlines()
+        why = lines[-1][-500:] if lines else f"exit {ih.returncode}"
+        try:
+            got = json.loads(ih.stdout) if ih.returncode == 0 else None
+        except json.JSONDecodeError:
+            got, why = None, "not JSON"
+        need = {"base", "broken"} | ({"head_tree"} if self.live else set())
+        if not isinstance(got, dict) or not need <= got.keys() or not all(isinstance(got[k], str) and got[k] for k in need):
+            raise GateUnavailable(f"gate input-hashes: {why if got is None else 'missing hashes'}")
+        return ih.stdout
+
     # ------------------------------------------------------------------ S5
     def run_gate(self, label: str, B: Path, K: Path, after: Path, past_scope: bool = False,
                  acceptance: str = "component") -> dict:
@@ -721,10 +737,11 @@ class Run:
             stubs = self.scratch / "stubs.json"
             stubs.write_text(json.dumps(self.stubbed()))
             live = ["--head-tree", str(self.case_dir / "head"), "--stubs", str(stubs)]
-        if getattr(self, "input_hashes", None):
-            hashes = self.scratch / f"{label}.input-hashes.json"
-            hashes.write_text(self.input_hashes)
-            live += ["--expect-hashes", str(hashes)]
+        if not getattr(self, "input_hashes", None):  # the tamper check is never skipped (§9.3)
+            raise GateUnavailable("no input hashes were recorded before the agent ran")
+        hashes = self.scratch / f"{label}.input-hashes.json"
+        hashes.write_text(self.input_hashes)
+        live += ["--expect-hashes", str(hashes)]
         gate("compare", *common, "--candidate", str(C), "--out", str(V), "--reference", self.reference, *live,
              "--acceptance", acceptance, check=False)  # 2 = gate-unavailable, 3 = partially accepted
         if not V.exists():
@@ -843,8 +860,7 @@ class Run:
             self.snapshot_paths = (B, K)
             # The gate's inputs as they are before any agent runs, kept in memory (not in a file the agent
             # could reach) and checked by `compare --expect-hashes`: a cheap tamper check (§9.3).
-            self.input_hashes = gate("input-hashes", "--config", str(self.config), "--base", str(B), "--broken", str(K),
-                                     *(["--head-tree", str(self.case_dir / "head")] if self.live else [])).stdout
+            self.input_hashes = self.record_input_hashes(B, K)
             self.timing["snapshots_s"] = time.time() - t0
             t0 = time.time()
             # Live, the head is the change itself; it does not build, so the audit reads its stubbed
