@@ -184,7 +184,7 @@
   },
   "elliptic-curve": {
     "github": "Beneficial-AI-Foundation/elliptic-curve",
-    "rev": "origin/main",
+    "rev": "origin/master",
     "proof_roots": [
       "EllipticCurve/"
     ],
